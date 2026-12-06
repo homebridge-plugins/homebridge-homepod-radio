@@ -358,13 +358,13 @@ class AtvStreamer:
             else:
                 raise ex
 
-    async def stream_file(self, file_path: str, stream_config: StreamConfig) -> None:
+    async def stream_file(self, file_path: str, stream_config: StreamConfig) -> int:
         atv_connected = await self.atv.connect()
 
         if not atv_connected:
             self.logger.error(
                 f"* Could not connect to ATV id: {self.atv.atv_identifier}")
-            return
+            return 1
 
         try:
             self.logger.info(f"* Starting to stream {file_path} ",)
@@ -372,6 +372,7 @@ class AtvStreamer:
                 await self.set_volume(stream_config.volume)
             metadata = await self.prepare_metadata(stream_config)
             await self.internal_stream_file(file_path, metadata, 0)
+            return 0
         finally:
             self.atv.close()
 
@@ -396,7 +397,7 @@ class AtvStreamer:
             if retry_count < 3:
                 await self.internal_stream_file(file_path, metadata, retry_count + 1)
             else:
-                raise ex
+                raise
 
     async def filter_filenames(self, audio_folder, filenames = []):
         filtered_filenames = [
@@ -423,7 +424,7 @@ async def fetch_stream_metadata(loop, stream_config: StreamConfig) -> MediaMetad
         if response.getcode() >= 400:
             _LOGGER.warning(
                 f"METADATA: error getting metadata, code: {response.getcode()}")
-            return (title, album, artwork_url, success)
+            return StreamMetadata(title, album, album, artwork_url, success)
         string = response.read().decode('utf-8')
         data = json.loads(string)
         _LOGGER.debug(f"METADATA: {data[0]}")
@@ -569,13 +570,14 @@ async def cli_handler(loop) -> None:
     atvStreamer = AtvStreamer(args.id, loop, _LOGGER)
 
     if args.file_path is not None:
-        await atvStreamer.stream_file(args.file_path, stream_config)
+        return await atvStreamer.stream_file(args.file_path, stream_config)
     elif stream_config.stream_url is not None:
         await atvStreamer.stream_url(stream_config)
     elif stream_config.volume > 0: 
         await atvStreamer.set_volume(stream_config.volume, True)
     else:
         _LOGGER.error("Nothing to do")
+        return 2
 
 
 async def appstart(loop) -> None:
@@ -602,10 +604,13 @@ async def appstart(loop) -> None:
     return 1
 
 
-def main() -> None:
+def main() -> int:
     """Application start here."""
-    loop = asyncio.get_event_loop()
-    return loop.run_until_complete(appstart(loop))
+    # asyncio.get_event_loop() no longer creates a loop on Python 3.14.
+    async def _start():
+        return await appstart(asyncio.get_running_loop())
+
+    return asyncio.run(_start())
 
 
 if __name__ == "__main__":
