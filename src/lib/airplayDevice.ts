@@ -49,7 +49,7 @@ export class AirPlayDevice {
         'https://www.apple.com/v/apple-music/q/images/shared/og__ckjrh2mu8b2a_image.png';
 
     private streaming: child.ChildProcess | undefined;
-    private warmPlaying = false;
+    private warmPlayback?: AbortController;
     private lastSeen!: number;
     private heartbeat: ReturnType<typeof setInterval> | undefined;
     private readonly stopRequested = new WeakSet<child.ChildProcess>();
@@ -112,22 +112,29 @@ export class AirPlayDevice {
         if (!this.validPlaybackVolume(volume, context)) {
             return false;
         }
-        // Prefer the shared warm worker (held pyatv connection) when available,
-        // falling back to the per-press spawn path below if it is down or fails.
-        if (this.warmPlayer && this.warmPlayer.isReady()) {
-            this.warmPlaying = true;
-            this.logger.info(`[${this.streamerName}] Started file streaming ${filePath} (warm)`);
+        if (this.warmPlayer) {
+            const playback = new AbortController();
+            this.warmPlayback = playback;
             try {
-                const ok = await this.warmPlayer.playFile(filePath, volume, this.streamerName);
-                this.warmPlaying = false;
-                if (ok) {
+                const result = await this.warmPlayer.playFile(filePath, volume, this.streamerName, playback.signal);
+                if (playback.signal.aborted) {
+                    return false;
+                }
+                if (result === 'played') {
                     this.debug(`[${this.streamerName}] Finished file streaming ${filePath} (warm)`);
                     return true;
                 }
-                this.logger.warn(`[${this.streamerName}] Warm play failed, falling back to spawn`);
+                if (result !== 'unavailable') {
+                    return false;
+                }
+                this.debug(`[${this.streamerName}] Warm worker unavailable; using cold playback`);
             } catch (err) {
-                this.warmPlaying = false;
-                this.logger.warn(`[${this.streamerName}] Warm play error, falling back to spawn: ${err}`);
+                this.logger.warn(`[${this.streamerName}] Warm play error: ${err}`);
+                return false;
+            } finally {
+                if (this.warmPlayback === playback) {
+                    this.warmPlayback = undefined;
+                }
             }
         }
 
@@ -298,7 +305,8 @@ export class AirPlayDevice {
     }
 
     private endStreaming(): void {
-        this.warmPlaying = false;
+        this.warmPlayback?.abort();
+        this.warmPlayback = undefined;
         const playback = this.streaming;
         if (!playback) {
             return;
@@ -331,6 +339,6 @@ export class AirPlayDevice {
     }
 
     public isPlaying(): boolean {
-        return !!this.streaming || this.warmPlaying;
+        return !!this.streaming || !!this.warmPlayback;
     }
 }

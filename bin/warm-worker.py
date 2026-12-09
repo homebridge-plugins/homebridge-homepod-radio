@@ -16,6 +16,8 @@ Protocol (newline-delimited JSON; one object per line):
     stdout  {"event": "ready"}                       (once, after startup)
             {"id": "<id>", "ok": true}
             {"id": "<id>", "ok": false, "error": "..."}
+            {"id": "<id>", "ok": false, "unavailable": true, "error": "..."}
+                (connection failed before volume or playback was attempted)
 
 All human-readable logging goes to **stderr** so that stdout stays a clean
 protocol channel. ``volume`` of 0 (or missing) means "do not change volume",
@@ -33,6 +35,7 @@ try:
     import pyatv
     from pyatv.const import Protocol
     from pyatv.interface import MediaMetadata
+    from playback_errors import FILE_PLAYBACK_ERRORS, MAX_ATTEMPTS, is_recoverable
     _PYATV_IMPORT_ERROR = None
 except ImportError as ex:
     pyatv = None
@@ -48,6 +51,10 @@ def _out(obj) -> None:
     """Write one protocol message to stdout and flush immediately."""
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
+
+
+class DeviceUnavailable(Exception):
+    """The warm worker could not establish a connection before playback."""
 
 
 class WarmConnection:
@@ -74,7 +81,7 @@ class WarmConnection:
             found = await pyatv.scan(self.loop, protocol=Protocol.RAOP, timeout=5)
             atvs = [a for a in found if a.name == self.identifier]
         if not atvs:
-            raise RuntimeError("device not found: %s" % self.identifier)
+            raise DeviceUnavailable("device not found: %s" % self.identifier)
         return atvs[0]
 
     async def ensure_connected(self):
@@ -109,29 +116,61 @@ class WarmConnection:
             ]
         return [file_path]
 
-    async def play(self, file_path: str, volume, title: str) -> None:
-        """Stream a file (or m3u) on the warm connection, reconnecting once on error."""
+    async def play(self, file_path: str, volume, title: str) -> bool:
+        """Play each entry independently on the same volume-checked connection."""
         async with self._lock:
-            last_err = None
-            for attempt in (1, 2):
+            finished = False
+            try:
                 try:
                     atv = await self.ensure_connected()
-                    if volume and int(volume) > 0:
+                except FILE_PLAYBACK_ERRORS as ex:
+                    if not is_recoverable(ex):
+                        raise
+                    raise DeviceUnavailable(str(ex)) from ex
+
+                if volume > 0:
+                    for attempt in range(1, MAX_ATTEMPTS + 1):
                         try:
                             await atv.audio.set_volume(float(volume))
-                        except Exception as ex:  # noqa: BLE001
-                            _LOGGER.warning("set_volume(%s) failed: %s", volume, ex)
-                    metadata = MediaMetadata(title=title, album=title, artist=None, artwork=None)
-                    for song in await self._expand(file_path):
-                        _LOGGER.info("streaming %s (attempt %d)", song, attempt)
-                        await atv.stream.stream_file(song, metadata)
-                    _LOGGER.info("finished streaming %s", file_path)
-                    return
-                except Exception as ex:  # noqa: BLE001
-                    last_err = ex
-                    _LOGGER.error("stream attempt %d failed: %s", attempt, ex)
-                    self.close()  # force a fresh connect on retry
-            raise last_err if last_err is not None else RuntimeError("play failed")
+                            break
+                        except FILE_PLAYBACK_ERRORS as ex:
+                            if not is_recoverable(ex):
+                                raise
+                            _LOGGER.error("set_volume(%s) attempt %d/%d failed: %s",
+                                          volume, attempt, MAX_ATTEMPTS, ex)
+                    else:
+                        _LOGGER.error("Playback aborted: could not set requested volume to %s", volume)
+                        return False
+
+                metadata = MediaMetadata(title=title, album=title, artist=None, artwork=None)
+                songs = await self._expand(file_path)
+                failed_files = 0
+                for song in songs:
+                    for attempt in range(1, MAX_ATTEMPTS + 1):
+                        _LOGGER.info("streaming %s (attempt %d/%d)", song, attempt, MAX_ATTEMPTS)
+                        try:
+                            await atv.stream.stream_file(song, metadata)
+                            break
+                        except FILE_PLAYBACK_ERRORS as ex:
+                            if not is_recoverable(ex):
+                                raise
+                            _LOGGER.error("File streaming attempt %d/%d failed for %s: %s",
+                                          attempt, MAX_ATTEMPTS, song, ex)
+                    else:
+                        failed_files += 1
+                        continue
+                    await asyncio.sleep(1)
+
+                if failed_files:
+                    _LOGGER.error("File playback finished with failures: %d/%d files failed",
+                                  failed_files, len(songs))
+                    return False
+                finished = True
+                _LOGGER.info("finished streaming %s", file_path)
+                return True
+            finally:
+                if not finished:
+                    self.close()
 
 
 async def _read_line(loop: asyncio.AbstractEventLoop) -> str:
@@ -143,6 +182,13 @@ async def main_async(identifier: str) -> None:
     loop = asyncio.get_running_loop()
     conn = WarmConnection(identifier, loop)
 
+    try:
+        await serve(conn, loop)
+    finally:
+        conn.close()
+
+
+async def serve(conn: WarmConnection, loop: asyncio.AbstractEventLoop) -> None:
     # Best-effort warmup; a failure here is non-fatal because the first play
     # will retry the scan/connect itself.
     try:
@@ -181,15 +227,18 @@ async def main_async(identifier: str) -> None:
                 _out({"id": req_id, "ok": False, "error": "missing file"})
                 continue
             try:
-                await conn.play(file_path, volume, title)
-                _out({"id": req_id, "ok": True})
-            except Exception as ex:  # noqa: BLE001
+                ok = await conn.play(file_path, volume, title)
+            except DeviceUnavailable as ex:
+                _out({"id": req_id, "ok": False, "unavailable": True, "error": str(ex)})
+            except Exception as ex:
+                if not is_recoverable(ex):
+                    _LOGGER.exception("Unexpected failure playing %s", file_path)
                 _out({"id": req_id, "ok": False, "error": str(ex)})
+            else:
+                _out({"id": req_id, "ok": ok})
             continue
 
         _out({"id": req_id, "ok": False, "error": "unknown cmd: %s" % cmd})
-
-    conn.close()
 
 
 def main() -> None:

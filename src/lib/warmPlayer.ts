@@ -9,8 +9,10 @@ import * as fs from 'fs';
 
 const __filename = fileURLToPath(import.meta.url);
 
+export type WarmPlayResult = 'played' | 'unavailable' | 'failed' | 'ambiguous';
+
 interface PendingRequest {
-    resolve: (ok: boolean) => void;
+    resolve: (result: WarmPlayResult) => void;
     timer: ReturnType<typeof setTimeout>;
 }
 
@@ -22,8 +24,7 @@ interface PendingRequest {
  * The worker is spawned once and kept alive; if it crashes it is restarted with
  * exponential backoff. Each play is a newline-delimited JSON request/response on
  * the worker's stdin/stdout (logs come back on stderr). When the worker is not
- * ready, `playFile()` resolves `false` so the caller can fall back to the
- * original per-press spawn path — behavior degrades gracefully.
+ * ready, an undispatched request can fall back to the per-press spawn path.
  */
 export class WarmPlayer {
     private worker: child.ChildProcess | undefined;
@@ -86,8 +87,16 @@ export class WarmPlayer {
             this.logger.error(`Warm worker spawn error: ${err}`);
         });
 
-        this.worker.on('exit', (code, signal) => {
-            // Output warning only outside of startup ()
+        // Writable errors can arrive after write() returns.
+        this.worker.stdin!.on('error', (err) => {
+            this.logger.warn(`Warm worker stdin error: ${err}`);
+            this.ready = false;
+            for (const pending of this.pending.values()) {
+                pending.resolve('ambiguous');
+            }
+        });
+
+        this.worker.on('close', (code, signal) => {
             if (this.startAttempts === 0) {
                 this.logger.warn(`Warm worker exited code=${code} signal=${signal}`);
             } else {
@@ -158,6 +167,10 @@ export class WarmPlayer {
             return;
         }
 
+        if (!msg || typeof msg !== 'object' || this.stopped) {
+            return;
+        }
+
         if (msg.event === 'ready') {
             this.ready = true;
             this.restartDelay = 1000; // healthy start resets backoff
@@ -169,13 +182,14 @@ export class WarmPlayer {
         if (msg.id !== undefined && msg.id !== null) {
             const key = String(msg.id);
             const pending = this.pending.get(key);
-            if (pending) {
+            if (pending && typeof msg.ok === 'boolean') {
                 clearTimeout(pending.timer);
                 this.pending.delete(key);
                 if (msg.ok === false && msg.error) {
                     this.logger.warn(`Warm play failed: ${msg.error}`);
                 }
-                pending.resolve(msg.ok === true);
+                pending.resolve(msg.ok ? 'played' :
+                    msg.unavailable === true && this.pending.size === 0 ? 'unavailable' : 'failed');
             }
         }
     }
@@ -200,13 +214,13 @@ export class WarmPlayer {
     private failAllPending(): void {
         for (const pending of this.pending.values()) {
             clearTimeout(pending.timer);
-            pending.resolve(false);
+            pending.resolve('ambiguous');
         }
         this.pending.clear();
     }
 
     public isReady(): boolean {
-        return this.ready && !!this.worker;
+        return this.ready && !!this.worker?.stdin?.writable;
     }
 
     private async getPlayDuration(filePath: string): Promise<number> {
@@ -238,42 +252,54 @@ export class WarmPlayer {
         return duration;
     }
 
-    /**
-     * Ask the warm worker to play a file. Resolves `true` on success, or `false`
-     * if the worker is unavailable or the play failed, so the caller can fall
-     * back to spawning stream.py.
-     */
-    public async playFile(filePath: string, volume: number, title: string): Promise<boolean> {
+    public async playFile(filePath: string, volume: number, title: string, signal?: AbortSignal): Promise<WarmPlayResult> {
+        const worker = this.worker;
+        if (this.stopped || signal?.aborted) {
+            return 'ambiguous';
+        }
         if (!this.isReady()) {
-            return Promise.resolve(false);
+            return this.pending.size === 0 ? 'unavailable' : 'ambiguous';
+        }
+
+        let playDuration = 0;
+        try {
+            const duration = await this.getPlayDuration(filePath);
+            if (Number.isFinite(duration)) {
+                playDuration = duration;
+            }
+        } catch (err) {
+            // A missing or unreadable entry must still reach Python's per-file retry loop.
+            this.debug(`Could not estimate warm playback duration for ${filePath}: ${err}`);
+        }
+
+        if (this.stopped || signal?.aborted) {
+            return 'ambiguous';
+        }
+        if (worker !== this.worker || !this.isReady()) {
+            return this.pending.size === 0 ? 'unavailable' : 'ambiguous';
         }
 
         const id = String(this.nextId++);
         const payload = JSON.stringify({ id, cmd: 'play', file: filePath, volume, title }) + '\n';
 
-        const playDuration = await this.getPlayDuration(filePath);
-
-        return new Promise<boolean>((resolve) => {
-            // Set minimu timeout of MIN_PLAY_TIMEOUT_MS
-            // Add a 10% headroom padding
+        return new Promise<WarmPlayResult>((resolve) => {
             const dynamicTimeout = Math.max(this.MIN_PLAY_TIMEOUT_MS, playDuration * 1000) * 1.1;
             this.logger.info(`Play duration: ${playDuration} seconds. Dynamic timeout: ${dynamicTimeout} milliseconds`);
 
             const timer = setTimeout(() => {
-                this.pending.delete(id);
+                // Keep tracking the worker's request until its reply or process close.
                 this.logger.warn(`Warm play timed out for ${filePath}`);
-                resolve(false);
+                resolve('ambiguous');
             }, dynamicTimeout);
 
             this.pending.set(id, { resolve, timer });
 
             try {
-                this.worker!.stdin!.write(payload);
+                worker!.stdin!.write(payload);
             } catch (err) {
-                clearTimeout(timer);
-                this.pending.delete(id);
+                this.ready = false;
                 this.logger.warn(`Failed to write to warm worker: ${err}`);
-                resolve(false);
+                resolve('ambiguous');
             }
         });
     }
@@ -289,7 +315,7 @@ export class WarmPlayer {
                 // ignore
             }
             try {
-                this.worker.kill('SIGTERM');
+                this.worker.kill('SIGINT');
             } catch {
                 // ignore
             }

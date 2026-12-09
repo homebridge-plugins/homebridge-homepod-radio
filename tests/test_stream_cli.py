@@ -8,11 +8,14 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
+from miniaudio import DecodeError
+
 
 STREAM_PATH = Path(__file__).resolve().parents[1] / "bin" / "stream.py"
 spec = importlib.util.spec_from_file_location("stream", STREAM_PATH)
 stream = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(stream)
+with patch.object(sys, "path", [str(STREAM_PATH.parent), *sys.path]):
+    spec.loader.exec_module(stream)
 
 
 class StreamCliTests(unittest.TestCase):
@@ -148,7 +151,7 @@ class StreamOperationTests(unittest.TestCase):
         self.check_playlist(
             [None, FileNotFoundError("receiver unavailable"),
              stream.atv_exceptions.ProtocolError("receiver unavailable"),
-             stream.DecodeError("receiver unavailable"), None],
+             DecodeError("receiver unavailable"), None],
             ["first.mp3"] + ["second.mp3"] * 3 + ["third.mp3"],
             successful_files=2, failed_files=("second.mp3",),
         )
