@@ -8,7 +8,6 @@ import { createInterface } from 'readline';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 
-const execAsync = promisify(child.exec);
 const execFileAsync = promisify(child.execFile);
 
 const pythonLogLevel = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ([A-Z]+) \[/;
@@ -44,6 +43,7 @@ const __filename = fileURLToPath(import.meta.url);
 export class AirPlayDevice {
     private readonly HEARTBEAT_TIMEOUT = 5000;
     private readonly LAST_SEEN_THRESHOLD_MS = 10000;
+    private static readonly PLAYBACK_TITLE_TIMEOUT_MS = 5000;
 
     private readonly DEFAULT_ARTWORK_URL =
         'https://www.apple.com/v/apple-music/q/images/shared/og__ckjrh2mu8b2a_image.png';
@@ -72,8 +72,10 @@ export class AirPlayDevice {
     }
 
     public async getPlaybackTitle(): Promise<string> {
-        const currentTitleCmd = `atvremote --id ${this.homepodId} title`;
-        const result = await execAsync(currentTitleCmd);
+        const result = await execFileAsync('atvremote', ['--id', this.homepodId, 'title'], {
+            timeout: AirPlayDevice.PLAYBACK_TITLE_TIMEOUT_MS,
+            killSignal: 'SIGKILL',
+        });
         return result.stdout.replace(/\r?\n|\r/g, ' ');
     }
 

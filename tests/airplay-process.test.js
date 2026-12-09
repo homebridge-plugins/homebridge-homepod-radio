@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import child from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -203,6 +203,44 @@ test('a rejected heartbeat check releases the guard for the next tick', async (t
     await ticks[0]();
     assert.equal(title.mock.callCount(), 2);
     assert.equal(device.isPlaying(), false);
+    await close(children[0], 0);
+});
+
+test('a hung title subprocess is killed and the next heartbeat can run', async (t) => {
+    const { device, children, ticks, expireHeartbeat, errors } = setupHeartbeat(t);
+    const dir = await mkdtemp(join(tmpdir(), 'radio-title-'));
+    const pidFile = join(dir, 'hung-title.pid');
+    const originalPath = process.env.PATH;
+    t.after(async () => {
+        process.env.PATH = originalPath;
+        await rm(dir, { recursive: true, force: true });
+    });
+    await writeFile(join(dir, 'atvremote'), [
+        '#!/usr/bin/env node',
+        "const { existsSync, writeFileSync } = require('node:fs');",
+        `const pidFile = ${JSON.stringify(pidFile)};`,
+        'if (existsSync(pidFile)) {',
+        "    console.log('Another song');",
+        '} else {',
+        "    process.on('SIGTERM', () => {});",
+        '    writeFileSync(pidFile, String(process.pid));',
+        '    setTimeout(() => process.exit(0), 12_000);',
+        '}',
+    ].join('\n'), { mode: 0o755 });
+    process.env.PATH = dir + delimiter + originalPath;
+
+    await device.playStream('https://example.com/radio', 'Morning', 0);
+    expireHeartbeat();
+    await ticks[0]();
+    assert.equal(device.isPlaying(), true);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /Heartbeat check failed/);
+    const hungPid = Number(await readFile(pidFile, 'utf8'));
+    assert.throws(() => process.kill(hungPid, 0), { code: 'ESRCH' });
+
+    await ticks[0]();
+    assert.equal(device.isPlaying(), false);
+    assert.equal(errors.length, 1);
     await close(children[0], 0);
 });
 
