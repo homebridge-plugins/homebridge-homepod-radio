@@ -223,6 +223,30 @@ test('a rejected heartbeat check releases the guard for the next tick', async (t
     assert.equal(device.isPlaying(), false);
 });
 
+test('title lookup passes the configured name or identifier to atvremote', async (t) => {
+    const { logger } = setup(t);
+    const dir = await mkdtemp(join(tmpdir(), 'radio-title-selector-'));
+    const originalPath = process.env.PATH;
+    t.after(async () => {
+        process.env.PATH = originalPath;
+        await rm(dir, { recursive: true, force: true });
+    });
+    await writeFile(join(dir, 'atvremote'), '#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)));\n', {
+        mode: 0o755,
+    });
+    process.env.PATH = dir + delimiter + originalPath;
+
+    for (const [target, selector] of [
+        ['Living Room', '--name'],
+        ['AABBCCDDEEFG', '--name'],
+        ['4a:A8:53:82:93:7c', '--id'],
+        ['4aA85382937c', '--id'],
+    ]) {
+        const device = new AirPlayDevice(target, logger, false, 'News');
+        assert.deepEqual(JSON.parse(await device.getPlaybackTitle()), [selector, target, 'title']);
+    }
+});
+
 test('a hung title subprocess is killed and the next heartbeat can run', async (t) => {
     const { device, children, ticks, expireHeartbeat, errors } = setupHeartbeat(t);
     const dir = await mkdtemp(join(tmpdir(), 'radio-title-'));

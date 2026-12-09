@@ -20,6 +20,58 @@ with patch.object(sys, "path", [str(WORKER_PATH.parent), *sys.path]):
     spec.loader.exec_module(worker)
 
 
+class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.loop = asyncio.get_running_loop()
+        scan = patch.object(worker.pyatv, "scan", new_callable=AsyncMock)
+        self.scan = scan.start()
+        self.addCleanup(scan.stop)
+        connect = patch.object(worker.pyatv, "connect", new_callable=AsyncMock)
+        self.connect = connect.start()
+        self.addCleanup(connect.stop)
+
+    def receiver(self, name, *protocols):
+        return SimpleNamespace(
+            name=name, address="127.0.0.1",
+            get_service={protocol: object() for protocol in protocols}.get,
+        )
+
+    async def connect_to(self, identifier):
+        return await worker.WarmConnection(identifier, self.loop).ensure_connected()
+
+    async def test_identifier_discovery_and_name_fallback(self):
+        for identifier in ("4a:A8:53:82:93:7c", "4aA85382937c"):
+            for fallback in (False, True):
+                with self.subTest(identifier=identifier, fallback=fallback):
+                    self.scan.reset_mock()
+                    self.connect.reset_mock()
+                    receiver = self.receiver(identifier, worker.Protocol.RAOP)
+                    self.scan.side_effect = [[], [receiver]] if fallback else [[receiver]]
+                    await self.connect_to(identifier)
+                    expected = [call(self.loop, identifier=identifier, timeout=5)]
+                    if fallback:
+                        expected.append(call(self.loop, timeout=5))
+                    self.assertEqual(self.scan.await_args_list, expected)
+                    self.connect.assert_awaited_once_with(receiver, self.loop)
+
+    async def test_name_discovery_requires_exact_name_and_raop(self):
+        name = "Living Room"
+        other_name = self.receiver("living room", worker.Protocol.RAOP)
+        no_raop = self.receiver(name, worker.Protocol.AirPlay)
+        first_match = self.receiver(name, worker.Protocol.AirPlay, worker.Protocol.RAOP)
+        duplicate = self.receiver(name, worker.Protocol.RAOP)
+        self.scan.return_value = [other_name, no_raop, first_match, duplicate]
+        await self.connect_to(name)
+        self.scan.assert_awaited_once_with(self.loop, timeout=5)
+        self.connect.assert_awaited_once_with(first_match, self.loop)
+
+    async def test_name_discovery_rejects_devices_without_raop(self):
+        name = "Living Room"
+        self.scan.return_value = [self.receiver(name, worker.Protocol.AirPlay)]
+        with self.assertRaises(worker.DeviceUnavailable):
+            await self.connect_to(name)
+        self.connect.assert_not_awaited()
+
 class WarmWorkerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.device = Mock()
@@ -221,9 +273,10 @@ from types import SimpleNamespace
 script, *args = sys.argv[1:]
 sys.path.insert(0, str(Path(script).parent))
 import pyatv
+from pyatv.const import Protocol
 
 async def scan(*args, **kwargs):
-    return [SimpleNamespace(name="test-device", address="127.0.0.1")]
+    return [SimpleNamespace(name="test-device", address="127.0.0.1", get_service=lambda _: Protocol.RAOP)]
 
 async def stream(*args):
     print("TEST_ACTIVE", file=sys.stderr, flush=True)

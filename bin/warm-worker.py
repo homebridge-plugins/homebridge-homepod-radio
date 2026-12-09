@@ -72,7 +72,7 @@ class WarmConnection:
         self.stopping = False
 
     async def _scan(self):
-        # Mirror stream.py: scan by 12-hex id / MAC first, else by RAOP name.
+        # Mirror stream.py: scan by 12-hex id / MAC first, then fall back to an exact name with RAOP.
         ident_regex = re.compile(r"^[0-9A-Fa-f]{12}$")
         mac_regex = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
         atvs = []
@@ -83,8 +83,11 @@ class WarmConnection:
             atvs = await pyatv.scan(self.loop, identifier=self.identifier, timeout=5)
         if not atvs:
             _LOGGER.info("scanning by name: %s", self.identifier)
-            found = await pyatv.scan(self.loop, protocol=Protocol.RAOP, timeout=5)
-            atvs = [a for a in found if a.name == self.identifier]
+            found = await pyatv.scan(self.loop, timeout=5)
+            atvs = [
+                atv for atv in found
+                if atv.name == self.identifier and atv.get_service(Protocol.RAOP) is not None
+            ]
         if not atvs:
             raise DeviceUnavailable("device not found: %s" % self.identifier)
         return atvs[0]

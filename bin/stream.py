@@ -177,12 +177,14 @@ class AtvWrapper:
             self.logger.info(f"Scanning by MAC: {self.atv_identifier}")
             atvs = await pyatv.scan(self.loop, identifier=self.atv_identifier, timeout=5)    
 
-        # If atv_identifier format is other, scan by protocol and filter by nanme
+        # Fall back to an exact name match on a device that advertises RAOP.
         if not atvs:
             self.logger.info(f"scanning by name: {self.atv_identifier}")
-            atvs = await pyatv.scan(self.loop, protocol=Protocol.RAOP, timeout=5)
-
-            atvs[:] = [atv for atv in atvs if self.atv_identifier == atv.name]
+            found = await pyatv.scan(self.loop, timeout=5)
+            atvs = [
+                atv for atv in found
+                if atv.name == self.atv_identifier and atv.get_service(Protocol.RAOP) is not None
+            ]
 
         if not atvs:
             self.logger.error("* No Device found")
