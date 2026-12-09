@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -20,6 +21,7 @@ with patch.object(sys, "path", [str(WORKER_PATH.parent), *sys.path]):
 class WarmWorkerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.device = Mock()
+        self.device.close.return_value = set()
         self.device.audio.set_volume = AsyncMock()
         self.device.stream.stream_file = AsyncMock()
         self.conn = worker.WarmConnection("test-device", asyncio.get_running_loop())
@@ -81,10 +83,9 @@ class WarmWorkerTests(unittest.IsolatedAsyncioTestCase):
                 self.device.stream.stream_file.side_effect = play
                 request = json.dumps({"id": "1", "cmd": "play", "file": "list.m3u"})
                 with patch.object(self.conn, "_expand", AsyncMock(return_value=["first.mp3", "last.mp3"])), \
-                        patch.object(worker, "_read_line", AsyncMock(side_effect=[request, ""])), \
                         patch.object(worker, "_out") as reply, \
                         self.assertLogs(worker._LOGGER, level="ERROR") as logs:
-                    await worker.serve(self.conn, self.conn.loop)
+                    await worker.handle_play(self.conn, json.loads(request))
 
                 self.assertIn("Traceback (most recent call last)", logs.output[-1])
                 self.assertIn("TypeError: unexpected playback error", logs.output[-1])
@@ -99,10 +100,8 @@ class WarmWorkerTests(unittest.IsolatedAsyncioTestCase):
         scan = AsyncMock(side_effect=OSError("network unavailable"))
         self.conn.atv = None
         request = json.dumps({"id": "1", "cmd": "play", "file": "sample.mp3", "volume": 25})
-        with patch.object(self.conn, "_scan", scan), \
-                patch.object(worker, "_read_line", AsyncMock(side_effect=[request, ""])), \
-                patch.object(worker, "_out") as reply:
-            await worker.serve(self.conn, self.conn.loop)
+        with patch.object(self.conn, "_scan", scan), patch.object(worker, "_out") as reply:
+            await worker.handle_play(self.conn, json.loads(request))
         self.assertEqual(reply.call_args.args[0], {
             "id": "1", "ok": False, "unavailable": True, "error": "network unavailable",
         })
@@ -110,15 +109,126 @@ class WarmWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.device.stream.stream_file.assert_not_awaited()
 
     async def test_cancellation_aborts_playlist_without_reply_and_closes_connection(self):
-        self.device.stream.stream_file.side_effect = asyncio.CancelledError
-        request = json.dumps({"id": "1", "cmd": "play", "file": "list.m3u"})
-        with patch.object(worker, "WarmConnection", return_value=self.conn), \
-                patch.object(self.conn, "_expand", AsyncMock(return_value=["first.mp3", "last.mp3"])), \
-                patch.object(worker, "_read_line", AsyncMock(return_value=request)), \
+        reader = asyncio.StreamReader()
+        active = asyncio.Event()
+        cleanup_started = asyncio.Event()
+        allow_cleanup = asyncio.Event()
+
+        async def stream(*args):
+            active.set()
+            await asyncio.Future()
+
+        async def finish_close():
+            cleanup_started.set()
+            await allow_cleanup.wait()
+
+        self.device.stream.stream_file.side_effect = stream
+        self.device.close.side_effect = lambda: {asyncio.create_task(finish_close())}
+
+        with patch.object(self.conn, "_expand", AsyncMock(return_value=["first.mp3", "last.mp3"])), \
                 patch.object(worker, "_out") as reply:
-            with self.assertRaises(asyncio.CancelledError):
-                await worker.main_async("test-device")
+            serve = asyncio.create_task(worker.serve(self.conn, reader))
+            reader.feed_data(b'{"id":"1","cmd":"play","file":"list.m3u"}\n')
+            await asyncio.wait_for(active.wait(), 1)
+            reader.feed_eof()
+            await asyncio.wait_for(cleanup_started.wait(), 1)
+            self.assertFalse(serve.done())
+            allow_cleanup.set()
+            await asyncio.wait_for(serve, 1)
 
         self.device.stream.stream_file.assert_awaited_once()
         self.device.close.assert_called_once()
         reply.assert_called_once_with({"event": "ready"})
+
+    async def test_cleanup_failure_prevents_clean_worker_exit(self):
+        reader = asyncio.StreamReader()
+        active = asyncio.Event()
+
+        async def stream(*args):
+            active.set()
+            await asyncio.Future()
+
+        async def finish_close():
+            raise OSError("receiver teardown failed")
+
+        self.device.stream.stream_file.side_effect = stream
+        self.device.close.side_effect = lambda: {asyncio.create_task(finish_close())}
+        with patch.object(worker, "_out") as reply:
+            serve = asyncio.create_task(worker.serve(self.conn, reader))
+            reader.feed_data(b'{"id":"1","cmd":"play","file":"sample.mp3"}\n')
+            await asyncio.wait_for(active.wait(), 1)
+            reader.feed_eof()
+            with self.assertRaises(worker.ReceiverCleanupError):
+                await asyncio.wait_for(serve, 1)
+        reply.assert_called_once_with({"event": "ready"})
+
+    async def test_managed_processes_exit_after_stream_and_receiver_cleanup(self):
+        # Exercise the real stdin pipe, Python runner, and exit status with a
+        # fake receiver that records the order of its async cleanup.
+        program = """
+import asyncio
+import runpy
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+script, *args = sys.argv[1:]
+sys.path.insert(0, str(Path(script).parent))
+import pyatv
+
+async def scan(*args, **kwargs):
+    return [SimpleNamespace(name="test-device", address="127.0.0.1")]
+
+async def stream(*args):
+    print("TEST_ACTIVE", file=sys.stderr, flush=True)
+    try:
+        await asyncio.Future()
+    finally:
+        await asyncio.sleep(0.05)
+        print("TEST_STREAM_CLEAN", file=sys.stderr, flush=True)
+
+async def close():
+    await asyncio.sleep(0.05)
+    print("TEST_RECEIVER_CLEAN", file=sys.stderr, flush=True)
+
+async def connect(*args, **kwargs):
+    return SimpleNamespace(stream=SimpleNamespace(stream_file=stream),
+                           push_updater=SimpleNamespace(start=lambda: None),
+                           close=lambda: {asyncio.create_task(close())})
+
+pyatv.scan = scan
+pyatv.connect = connect
+sys.argv = [script, "--id", "test-device", *args]
+runpy.run_path(script, run_name="__main__")
+"""
+        for warm in (True, False):
+            with self.subTest(mode="warm" if warm else "cold"):
+                script = WORKER_PATH if warm else WORKER_PATH.with_name("stream.py")
+                args = [] if warm else ["--file", "sample.mp3"]
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable, "-c", program, str(script), *args,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env={**os.environ, "HOMEPOD_RADIO_MANAGED_PLAYBACK": "1"},
+                )
+                try:
+                    if warm:
+                        self.assertEqual(json.loads(await asyncio.wait_for(proc.stdout.readline(), 5)),
+                                         {"event": "ready"})
+                        proc.stdin.write(b'{"id":"1","cmd":"play","file":"sample.mp3"}\n')
+                        await proc.stdin.drain()
+                    while True:
+                        line = await asyncio.wait_for(proc.stderr.readline(), 5)
+                        if not line:
+                            self.fail(f"Python exited before playback: {await proc.stdout.read()!r}")
+                        if line.strip() == b"TEST_ACTIVE":
+                            break
+                    stdout, stderr = await asyncio.wait_for(proc.communicate(b""), 5)
+                    self.assertEqual(proc.returncode, 0, (stdout, stderr))
+                    self.assertEqual([line for line in stderr.splitlines() if line.startswith(b"TEST_")],
+                                     [b"TEST_STREAM_CLEAN", b"TEST_RECEIVER_CLEAN"])
+                finally:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.communicate()

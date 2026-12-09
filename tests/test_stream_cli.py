@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
+from pyatv import exceptions as atv_exceptions
+
 from miniaudio import DecodeError
 
 
@@ -70,6 +72,7 @@ class StreamCliTests(unittest.TestCase):
 class StreamOperationTests(unittest.TestCase):
     def setUp(self):
         self.device = Mock()
+        self.device.close.return_value = set()
         self.device.audio.set_volume = AsyncMock()
         self.connect = self.start_patch(
             patch.object(stream.pyatv, "connect", AsyncMock(return_value=self.device))
@@ -140,7 +143,7 @@ class StreamOperationTests(unittest.TestCase):
         self.spawn.assert_not_awaited()
 
     def test_playlist_retries_only_the_current_file_and_advances_on_success(self):
-        unavailable = stream.atv_exceptions.ConnectionLostError("receiver unavailable")
+        unavailable = atv_exceptions.ConnectionLostError("receiver unavailable")
         self.check_playlist(
             [None, unavailable, unavailable, None, None],
             ["first.mp3"] + ["second.mp3"] * 3 + ["third.mp3"],
@@ -150,14 +153,14 @@ class StreamOperationTests(unittest.TestCase):
     def test_playlist_continues_after_middle_file_exhausts_attempts(self):
         self.check_playlist(
             [None, FileNotFoundError("receiver unavailable"),
-             stream.atv_exceptions.ProtocolError("receiver unavailable"),
+             atv_exceptions.ProtocolError("receiver unavailable"),
              DecodeError("receiver unavailable"), None],
             ["first.mp3"] + ["second.mp3"] * 3 + ["third.mp3"],
             successful_files=2, failed_files=("second.mp3",),
         )
 
     def test_playlist_reports_multiple_failures(self):
-        unavailable = stream.atv_exceptions.ConnectionLostError("receiver unavailable")
+        unavailable = atv_exceptions.ConnectionLostError("receiver unavailable")
         self.check_playlist(
             [unavailable] * 6 + [None],
             ["first.mp3"] * 3 + ["second.mp3"] * 3 + ["third.mp3"],
@@ -165,7 +168,7 @@ class StreamOperationTests(unittest.TestCase):
         )
 
     def test_playlist_reports_all_failures(self):
-        unavailable = stream.atv_exceptions.ConnectionLostError("receiver unavailable")
+        unavailable = atv_exceptions.ConnectionLostError("receiver unavailable")
         self.check_playlist(
             [unavailable] * 9,
             ["first.mp3"] * 3 + ["second.mp3"] * 3 + ["third.mp3"] * 3,
@@ -173,7 +176,7 @@ class StreamOperationTests(unittest.TestCase):
         )
 
     def test_single_file_exhaustion_returns_one(self):
-        self.device.stream.stream_file.side_effect = stream.atv_exceptions.ConnectionLostError("receiver unavailable")
+        self.device.stream.stream_file.side_effect = atv_exceptions.ConnectionLostError("receiver unavailable")
         with self.assertLogs(stream._LOGGER, level="ERROR") as logs:
             self.assertEqual(self.run_operation("--file", "sample.mp3"), 1)
         self.assertEqual(
@@ -186,7 +189,7 @@ class StreamOperationTests(unittest.TestCase):
 
     def test_playlist_cancellation_stops_playback_and_closes_device(self):
         self.device.stream.stream_file.side_effect = [
-            None, stream.atv_exceptions.ConnectionLostError("receiver unavailable"), asyncio.CancelledError(),
+            None, atv_exceptions.ConnectionLostError("receiver unavailable"), asyncio.CancelledError(),
         ]
         with TemporaryDirectory() as directory:
             playlist = Path(directory) / "tracks.m3u"
@@ -215,7 +218,7 @@ class StreamOperationTests(unittest.TestCase):
                         raise TypeError("unexpected playback bug")
                     except TypeError as ex:
                         if wrapped:
-                            raise stream.atv_exceptions.ProtocolError("streaming failed") from ex
+                            raise atv_exceptions.ProtocolError("streaming failed") from ex
                         raise
 
                 self.device.stream.stream_file.side_effect = play

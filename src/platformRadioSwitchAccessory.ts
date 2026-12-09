@@ -27,12 +27,8 @@ export class HomepodRadioSwitchAccessory implements AccessoryPlugin {
             })
             .on(CharacteristicEventTypes.SET, (value: CharacteristicValue, callback: CharacteristicSetCallback) => {
                 this.platform.logger.info(`[${this.streamer.streamerName()} Radio Switch] SET ON: ${value}`);
-                if (value) {
-                    this.streamer.startPlaying();
-                } else {
-                    this.streamer.stopPlaying();
-                }
-                callback();
+                const change = value ? this.streamer.startPlaying() : this.streamer.stopPlaying();
+                void change.then(() => callback(), (error: Error) => callback(error));
             });
 
         this.informationService =

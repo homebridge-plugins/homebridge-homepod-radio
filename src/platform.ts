@@ -90,13 +90,22 @@ export class HomepodRadioPlatform implements DynamicPlatformPlugin {
             }
         });
 
-        this.api.on('shutdown', () => {
+        this.api.on('shutdown', async () => {
             this.logger.info('Platform: shutdown...');
-            this.playbackControllers.forEach((controller) => controller.shutdown());
             if (this.platformConfig.httpPort > 0) {
                 this.httpService.stop();
             }
-            this.warmPlayers.forEach((player) => player.stop());
+            const results = await Promise.allSettled([
+                ...[...this.playbackControllers.values()].map((controller) => controller.shutdown()),
+                ...[...this.warmPlayers.values()].map((player) => player.stop()),
+            ]);
+            for (const result of results) {
+                if (result.status === 'rejected') {
+                    this.logger.error(`Playback shutdown failed: ${result.reason}`);
+                } else if (result.value === false) {
+                    this.logger.error('Warm worker shutdown could not be confirmed');
+                }
+            }
         });
     }
 

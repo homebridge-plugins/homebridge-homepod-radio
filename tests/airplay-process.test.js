@@ -19,6 +19,7 @@ function setup(t) {
     const children = [];
     const spawn = t.mock.method(child, 'spawn', () => {
         const playback = new EventEmitter();
+        playback.stdin = new PassThrough();
         playback.stdout = new PassThrough();
         playback.stderr = new PassThrough();
         children.push(playback);
@@ -44,8 +45,9 @@ test('an asynchronous Python launch error clears playback and logs once', async 
     await device.playStream('https://example.com/radio', 'Morning', 25);
     const playback = children[0];
     playback.emit('error', new Error('spawn python3 ENOENT'));
-    assert.equal(device.isPlaying(), false);
+    assert.equal(device.isPlaying(), true);
     await close(playback, -2);
+    assert.equal(device.isPlaying(), false);
     assert.equal(errors.length, 1);
     assert.match(errors[0], /Morning .*example\.com\/radio.*Living Room.*ENOENT/);
 });
@@ -59,7 +61,7 @@ test('a failing file reports drained Python diagnostics from both pipes', async 
     playback.stdout.write('2026-12-09 11:22:33 DEBUG [stream]: routine output\n');
     playback.stdout.write('2026-12-09 11:22:33 ERR');
     playback.emit('exit', 1, null);
-    assert.equal(device.isPlaying(), false);
+    assert.equal(device.isPlaying(), true);
     assert.deepEqual(errors, []);
     playback.stdout.write('OR [stream]: Playback aborted: could not set requested volume');
     playback.stderr.write('stream.py: error: invalid option');
@@ -71,64 +73,60 @@ test('a failing file reports drained Python diagnostics from both pipes', async 
     assert.doesNotMatch(errors[0], /routine output/);
 });
 
-test('a termination observed during signal delivery is already marked as intentional', async (t) => {
+test('cold stop waits for exit and closed pipes before allowing replacement', async (t) => {
     const { device, children, errors } = setup(t);
     await device.playFile('/media/story.mp3', 0);
     const playback = children[0];
-    playback.pid = 12345;
-    t.mock.method(process, 'kill', () => {
-        playback.emit('exit', null, 'SIGKILL');
-        playback.emit('close', null, 'SIGKILL');
-        return true;
-    });
-
-    await device.stop();
+    const stop = device.stop();
+    await Promise.resolve();
+    assert.equal(playback.stdin.writableEnded, true);
+    assert.equal(device.isPlaying(), true);
+    playback.emit('exit', 0, null);
+    assert.equal(device.isPlaying(), true);
+    assert.equal(await device.playFile('/media/new.mp3', 0), false);
+    await close(playback, 0);
+    assert.equal(await stop, true);
     assert.equal(device.isPlaying(), false);
     assert.deepEqual(errors, []);
 });
 
-test('failed signal delivery leaves a subsequent SIGKILL visible as a failure', async (t) => {
+test('a forced cold termination blocks future playback when cleanup was not confirmed', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const { device, children, errors } = setup(t);
     await device.playFile('/media/story.mp3', 0);
     const playback = children[0];
-    playback.pid = 12345;
-    t.mock.method(process, 'kill', () => {
-        throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
-    });
-
-    await device.stop();
-    playback.emit('exit', null, 'SIGKILL');
+    playback.kill = t.mock.fn(() => true);
+    const stop = device.stop();
+    await Promise.resolve();
+    t.mock.timers.tick(5_000);
+    await new Promise(setImmediate);
+    assert.deepEqual(playback.kill.mock.calls[0].arguments, ['SIGKILL']);
     await close(playback, null, 'SIGKILL');
-    assert.equal(errors.length, 2);
-    assert.match(errors[0], /Error stopping playback.*operation not permitted/);
-    assert.match(errors[1], /Python failed.*story\.mp3.*SIGKILL/);
+    assert.equal(await stop, false);
+    assert.equal(await device.playStream('https://example.com/new', 'New', 20), false);
+    assert.equal(children.length, 1);
+    assert.match(errors.join('\n'), /Could not confirm playback stopped/);
 });
 
-test('intentional stop is quiet and stale child events leave the new radio heartbeat running', async (t) => {
+test('stale child events leave the new radio heartbeat running', async (t) => {
     const { device, children, errors } = setup(t);
-    const kill = t.mock.method(process, 'kill', () => true);
     await device.playStream('https://example.com/old', 'Old', 0);
     const old = children[0];
-    old.pid = 12345;
-    await device.stop();
-    assert.deepEqual(kill.mock.calls[0].arguments, [12345, 'SIGKILL']);
-    await device.playStream('https://example.com/new', 'New', 20);
+    const replacement = device.playStream('https://example.com/new', 'New', 20);
+    assert.equal(children.length, 1);
+    await close(old, 0);
+    assert.equal(await replacement, true);
     const heartbeat = device.heartbeat;
-    old.stdout.write('late output\n');
-    old.emit('exit', null, 'SIGKILL');
-    await close(old, null, 'SIGKILL');
+    old.emit('exit', 0, null);
+    old.emit('close', 0, null);
     assert.deepEqual(errors, []);
     assert.equal(device.isPlaying(), true);
     assert.ok(heartbeat);
     assert.equal(device.heartbeat, heartbeat);
 
-    const replacement = children[1];
-    replacement.emit('exit', null, 'SIGTERM');
-    await close(replacement, null, 'SIGTERM');
+    await close(children[1], 0);
     assert.equal(device.isPlaying(), false);
     assert.equal(device.heartbeat, undefined);
-    assert.equal(errors.length, 1);
-    assert.match(errors[0], /New .*Living Room.*SIGTERM/);
 });
 
 function setupHeartbeat(t) {
@@ -155,9 +153,11 @@ test('heartbeat ticks cannot overlap for a playback process', async (t) => {
     assert.equal(title.mock.callCount(), 1);
 
     pending.resolve('Another song');
+    await Promise.resolve();
+    assert.equal(device.isPlaying(), true);
+    await close(children[0], 0);
     await firstCheck;
     assert.equal(device.isPlaying(), false);
-    await close(children[0], 0);
 });
 
 test('a delayed heartbeat cannot stop replacement playback or block its own check', async (t) => {
@@ -170,7 +170,9 @@ test('a delayed heartbeat cannot stop replacement playback or block its own chec
     expireHeartbeat();
     const oldCheck = ticks[0]();
 
-    await device.playStream('https://example.com/new', 'New', 0);
+    const replace = device.playStream('https://example.com/new', 'New', 0);
+    await close(children[0], 0);
+    await replace;
     const heartbeat = device.heartbeat;
     expireHeartbeat();
     const newCheck = ticks[1]();
@@ -180,13 +182,14 @@ test('a delayed heartbeat cannot stop replacement playback or block its own chec
     await oldCheck;
     assert.equal(device.isPlaying(), true);
     assert.equal(device.heartbeat, heartbeat);
-    await close(children[0], 0);
     assert.deepEqual(errors, []);
 
     newTitle.resolve('New title');
+    await Promise.resolve();
+    assert.equal(device.isPlaying(), true);
+    await close(children[1], 0);
     await newCheck;
     assert.equal(device.isPlaying(), false);
-    await close(children[1], 0);
 });
 
 test('a rejected heartbeat check releases the guard for the next tick', async (t) => {
@@ -200,10 +203,13 @@ test('a rejected heartbeat check releases the guard for the next tick', async (t
     assert.equal(errors.length, 1);
     assert.match(errors[0], /Heartbeat check failed.*title lookup failed/);
 
-    await ticks[0]();
+    const stopped = ticks[0]();
+    await Promise.resolve();
     assert.equal(title.mock.callCount(), 2);
-    assert.equal(device.isPlaying(), false);
+    assert.equal(device.isPlaying(), true);
     await close(children[0], 0);
+    await stopped;
+    assert.equal(device.isPlaying(), false);
 });
 
 test('a hung title subprocess is killed and the next heartbeat can run', async (t) => {
@@ -238,10 +244,13 @@ test('a hung title subprocess is killed and the next heartbeat can run', async (
     const hungPid = Number(await readFile(pidFile, 'utf8'));
     assert.throws(() => process.kill(hungPid, 0), { code: 'ESRCH' });
 
-    await ticks[0]();
+    const stopped = ticks[0]();
+    const playback = children[0];
+    await finished(playback.stdin, { readable: false });
+    await close(playback, 0);
+    await stopped;
     assert.equal(device.isPlaying(), false);
     assert.equal(errors.length, 1);
-    await close(children[0], 0);
 });
 
 test('invalid configured volume does not start playback', async (t) => {
