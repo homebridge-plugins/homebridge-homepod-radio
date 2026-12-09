@@ -2,7 +2,6 @@
 
 import argparse
 import io
-import urllib.request
 import traceback
 import sys
 import logging
@@ -16,11 +15,10 @@ import pyatv
 from asyncio.streams import StreamReader
 from io import BufferedReader, BufferedReader
 from datetime import datetime
+from functools import partial
 
 from urllib.parse import urlparse
 
-from miniaudio import DecodeError
-from pyatv import exceptions as atv_exceptions
 from pyatv.const import Protocol
 from pyatv.interface import PushListener, DeviceListener, AppleTV
 from pyatv.interface import MediaMetadata
@@ -28,18 +26,15 @@ from pyatv.scripts import (
     log_current_version,
 )
 
+from playback_errors import FILE_PLAYBACK_ERRORS, MAX_ATTEMPTS as _MAX_ATTEMPTS, is_recoverable
+from playback_lifecycle import (
+    ReceiverCleanupError, close_receiver, finish_cleanup, playback_input,
+    stream_with_receiver_cleanup,
+)
+from radio_fetch import fetch_radio_url
+
 
 _LOGGER = logging.getLogger(__name__)
-_MAX_ATTEMPTS = 3
-_FILE_PLAYBACK_ERRORS = (
-    OSError,
-    asyncio.TimeoutError,
-    DecodeError,
-    atv_exceptions.ConnectionFailedError,
-    atv_exceptions.ConnectionLostError,
-    atv_exceptions.OperationTimeoutError,
-    atv_exceptions.ProtocolError,
-)
 
 
 def is_valid_url(url) -> bool:
@@ -158,9 +153,10 @@ class AtvWrapper:
         self.loop = loop
         self.logger = logger
 
-    def close(self) -> None:
+    async def close(self) -> None:
         if self.atv is not None:
-            self.atv.close()
+            atv, self.atv = self.atv, None
+            await close_receiver(atv)
 
     async def connect(self) -> bool:
         # Scanning by Protocol does not return all the identifiers
@@ -219,10 +215,10 @@ class AtvWrapper:
         pass
 
     async def stream_buffer(self, stream: io.BufferedReader, metadata: MediaMetadata) -> None:
-        await self.atv.stream.stream_file(stream, metadata)
+        await stream_with_receiver_cleanup(self.atv.stream.stream_file, stream, metadata)
 
     async def stream_file(self, file: str, metadata: MediaMetadata) -> None:
-        await self.atv.stream.stream_file(file, metadata)
+        await stream_with_receiver_cleanup(self.atv.stream.stream_file, file, metadata)
 
 
 class AtvStreamer:
@@ -232,6 +228,7 @@ class AtvStreamer:
         self.loop = loop
         self.logger = logger
         self.streaming_finished = False
+        self.stopping = False
         self.last_seen_stream = datetime.now()
 
     def stream_heartbeat(self) -> None:
@@ -246,7 +243,7 @@ class AtvStreamer:
             return await self.atv.set_volume(volume)
         finally:
             if connect_atv:
-                self.atv.close()
+                await self.atv.close()
 
     async def prepare_playback_volume(self, volume: int) -> bool:
         if volume <= 0 or await self.set_volume(volume):
@@ -267,14 +264,21 @@ class AtvStreamer:
             if not await self.prepare_playback_volume(stream_config.volume):
                 return 1
 
-            ffmpeg_proc = await asp.create_subprocess_exec(
+            launch = asyncio.create_task(asp.create_subprocess_exec(
                 'ffmpeg',
+                '-nostdin',
                 '-rtbufsize', '25M',
                 '-i', stream_config.stream_url,
                 '-f', 'mp3',
                 '-',
-                stdin=None, stdout=asp.PIPE, stderr=None,
-            )
+                stdin=asp.DEVNULL, stdout=asp.PIPE, stderr=None,
+            ))
+            try:
+                ffmpeg_proc = await asyncio.shield(launch)
+            except asyncio.CancelledError:
+                # Retain ownership if EOF arrives while ffmpeg is spawning.
+                ffmpeg_proc = await launch
+                raise
             self.logger.info(
                 f"* Starting to stream url: {stream_config.stream_url}")
 
@@ -304,29 +308,41 @@ class AtvStreamer:
                     return 1
             await asyncio.sleep(1)
             return 0
+        except ReceiverCleanupError:
+            raise
         except Exception:
+            if self.stopping:
+                raise
             self.logger.exception("streaming error")
             return 1
         finally:
             self.streaming_finished = True
-            for task in tasks:
+            await finish_cleanup(asyncio.create_task(self.close_radio(tasks, done, ffmpeg_proc)))
+
+    async def close_radio(self, tasks, done, ffmpeg_proc) -> None:
+        for task in tasks:
+            if not task.done():
                 task.cancel()
-            try:
-                await asyncio.gather(*tasks, return_exceptions=True)
-                for task in tasks:
-                    if task not in done and not task.cancelled():
-                        task.result()
-            finally:
+        try:
+            # Close the producer before waiting for pyatv to finish with its input.
+            if ffmpeg_proc is not None and ffmpeg_proc.returncode is None:
                 try:
-                    if ffmpeg_proc is not None:
-                        if ffmpeg_proc.returncode is None:
-                            try:
-                                ffmpeg_proc.kill()
-                            except ProcessLookupError:
-                                pass
-                        await ffmpeg_proc.communicate()
-                finally:
-                    self.atv.close()
+                    ffmpeg_proc.kill()
+                except ProcessLookupError:
+                    pass
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, ReceiverCleanupError):
+                    raise result
+            for task in tasks:
+                if task not in done and not task.cancelled():
+                    task.result()
+        finally:
+            try:
+                if ffmpeg_proc is not None:
+                    await ffmpeg_proc.communicate()
+            finally:
+                await self.atv.close()
 
     async def prepare_metadata(self, stream_config: StreamConfig) -> MediaMetadata:
         artwork = await self.get_artwork(stream_config.artwork_url)
@@ -358,14 +374,11 @@ class AtvStreamer:
             self.logger.info(f"METADATA get artwork skipped: empty artwork")
             return None
 
-        artwork = None
         try:
-            artwork_response = await self.loop.run_in_executor(None, urllib.request.urlopen, artwork_url)
-            artwork = artwork_response.read()
-            return artwork
+            return await fetch_radio_url(artwork_url)
         except Exception as ex:
             self.logger.error(f"METADATA GET ARTWORK error: {ex}")
-            return artwork
+            return None
 
     async def update_artwork(self, artwork_url: str) -> bool:
         artwork = await self.get_artwork(artwork_url)
@@ -393,7 +406,7 @@ class AtvStreamer:
 
         metadata_updated = False
         while True:
-            stream_metadata = await fetch_stream_metadata(self.loop, stream_config)
+            stream_metadata = await fetch_stream_metadata(stream_config)
             self.logger.info(
                 f"METADATA fetch: ({stream_metadata.title}, {stream_metadata.album}, {stream_metadata.artwork_url}, {stream_metadata.ready})")
             await asyncio.sleep(5)
@@ -403,32 +416,30 @@ class AtvStreamer:
             try:
                 await self.atv.stream_buffer(reader, metadata)
                 return
-            except TimeoutError:
-                # Timeouts have no local retry. A TEARDOWN timeout is still an
-                # operational error unless the task was explicitly cancelled.
+            except (TimeoutError, ReceiverCleanupError):
                 raise
             except Exception as ex:
+                if self.stopping:
+                    raise
                 self.logger.error(
                     f"ATV radio streaming attempt {attempt}/{_MAX_ATTEMPTS} failed: {ex}")
                 if attempt == _MAX_ATTEMPTS:
                     raise
 
     async def stream_file(self, file_path: str, stream_config: StreamConfig) -> int:
-        atv_connected = await self.atv.connect()
-
-        if not atv_connected:
-            self.logger.error(
-                f"* Could not connect to ATV id: {self.atv.atv_identifier}")
-            return 1
-
         try:
+            if not await self.atv.connect():
+                self.logger.error(
+                    f"* Could not connect to ATV id: {self.atv.atv_identifier}")
+                return 1
+
             if not await self.prepare_playback_volume(stream_config.volume):
                 return 1
             self.logger.info(f"* Starting to stream {file_path} ",)
             metadata = await self.prepare_metadata(stream_config)
             return await self.internal_stream_file(file_path, metadata)
         finally:
-            self.atv.close()
+            await self.atv.close()
 
     async def internal_stream_file(self, file_path: str, metadata: MediaMetadata) -> int:
         if file_path.endswith((".m3u", ".m3u8")):
@@ -444,12 +455,11 @@ class AtvStreamer:
                 self.logger.info(f"Playing {song_path} (attempt {attempt}/{_MAX_ATTEMPTS})")
                 try:
                     await self.atv.stream_file(song_path, metadata)
+                    if self.stopping:
+                        raise asyncio.CancelledError()
                     break
-                except _FILE_PLAYBACK_ERRORS as ex:
-                    # pyatv wraps unexpected send_audio errors in ProtocolError.
-                    if (isinstance(ex, atv_exceptions.ProtocolError)
-                            and ex.__cause__ is not None
-                            and not isinstance(ex.__cause__, _FILE_PLAYBACK_ERRORS)):
+                except FILE_PLAYBACK_ERRORS as ex:
+                    if self.stopping or not is_recoverable(ex):
                         raise
                     self.logger.error(
                         f"ATV file streaming attempt {attempt}/{_MAX_ATTEMPTS} failed for {song_path}: {ex}")
@@ -475,7 +485,7 @@ class AtvStreamer:
         return filtered_filenames
 
 
-async def fetch_stream_metadata(loop, stream_config: StreamConfig) -> MediaMetadata:
+async def fetch_stream_metadata(stream_config: StreamConfig) -> StreamMetadata:
     title = stream_config.title
     album = stream_config.album
     artwork_url = stream_config.artwork_url
@@ -485,13 +495,7 @@ async def fetch_stream_metadata(loop, stream_config: StreamConfig) -> MediaMetad
         return StreamMetadata(title, album, album, artwork_url, success)
 
     try:
-        response = await loop.run_in_executor(None, urllib.request.urlopen, stream_config.metadata_url)
-        if response.getcode() >= 400:
-            _LOGGER.warning(
-                f"METADATA: error getting metadata, code: {response.getcode()}")
-            return StreamMetadata(title, album, album, artwork_url, success)
-        string = response.read().decode('utf-8')
-        data = json.loads(string)
+        data = json.loads(await fetch_radio_url(stream_config.metadata_url))
         _LOGGER.debug(f"METADATA: {data[0]}")
 
         current_song = data[0]
@@ -635,20 +639,44 @@ async def cli_handler(loop) -> int:
     atvStreamer = AtvStreamer(args.id, loop, _LOGGER)
 
     if args.file_path is not None:
-        return await atvStreamer.stream_file(args.file_path, stream_config)
+        play = partial(atvStreamer.stream_file, args.file_path, stream_config)
     elif stream_config.stream_url is not None:
-        return await atvStreamer.stream_url(stream_config)
+        play = partial(atvStreamer.stream_url, stream_config)
     elif stream_config.volume > 0:
         return 0 if await atvStreamer.set_volume(stream_config.volume, True) else 1
+    else:
+        _LOGGER.error("Nothing to do")
+        return 2
 
-    _LOGGER.error("Nothing to do")
-    return 2
+    if os.environ.get("HOMEPOD_RADIO_MANAGED_PLAYBACK") != "1":
+        return await play()
+
+    async with playback_input() as reader:
+        eof = asyncio.create_task(reader.read())
+        task = asyncio.create_task(play())
+        try:
+            done, _ = await asyncio.wait({eof, task}, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                return task.result()
+            atvStreamer.stopping = True
+            task.cancel()
+            try:
+                return await task
+            except asyncio.CancelledError:
+                return 0
+            except Exception as ex:
+                raise ReceiverCleanupError("Could not finish playback shutdown") from ex
+        finally:
+            eof.cancel()
 
 
 async def appstart(loop) -> int:
     """Start the asyncio event loop and runs the application."""
     try:
         return await cli_handler(loop)
+    except ReceiverCleanupError:
+        _LOGGER.exception("Receiver cleanup failed")
+        return 3
     except Exception:
         _LOGGER.exception("Operation failed")
         return 1
@@ -664,7 +692,7 @@ def main() -> int:
         return asyncio.run(_start())
     except KeyboardInterrupt:
         _LOGGER.info("Stopped by user")
-        return 0
+        return 3 if os.environ.get("HOMEPOD_RADIO_MANAGED_PLAYBACK") == "1" else 0
 
 
 if __name__ == "__main__":

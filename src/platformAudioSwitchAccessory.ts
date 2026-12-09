@@ -49,12 +49,8 @@ export class HomepodAudioSwitchAccessory implements AccessoryPlugin, PlaybackStr
                 CharacteristicEventTypes.SET,
                 (value: CharacteristicValue, callback: CharacteristicSetCallback) => {
                     this.platform.logger.info(`[${this.streamerName()}] Setting State On: ${value}`);
-                    if (value) {
-                        this.startPlaying();
-                    } else {
-                        this.stopPlaying();
-                    }
-                    callback();
+                    const change = value ? this.startPlaying() : this.stopPlaying();
+                    void change.then(() => callback(), (error: Error) => callback(error));
                 },
             );
 
@@ -87,11 +83,13 @@ export class HomepodAudioSwitchAccessory implements AccessoryPlugin, PlaybackStr
         this.platform.logger.info(
             `[${this.streamerName()}] Stopping playback - received stop request from ${source.streamerName()} `,
         );
-        await this.device.stop();
+        if (!await this.device.stop()) {
+            throw new Error(`Could not confirm playback stopped on ${this.homepodId}`);
+        }
     }
 
     async shutdownRequested(): Promise<void> {
-        return await Promise.resolve();
+        await this.stopPlaying();
     }
 
     async platformLaunched(): Promise<void> {
@@ -107,15 +105,18 @@ export class HomepodAudioSwitchAccessory implements AccessoryPlugin, PlaybackStr
     }
 
     async startPlaying(): Promise<void> {
-        await this.playbackController.requestStop(this);
         const mediaPath = this.platform.platformConfig.mediaPath || os.homedir();
         const filePath = path.join(mediaPath, this.audioConfig.fileName);
-        await this.playbackController.updateVolume(this.homepodId, this.audioConfig.volume);
-        await this.device.playFile(filePath, this.audioConfig.volume);
+        await this.playbackController.replace(this, this.homepodId, this.audioConfig.volume, () => {
+            void this.device.playFile(filePath, this.audioConfig.volume);
+        });
     }
 
     async stopPlaying(): Promise<void> {
-        await this.device.stop();
+        this.playbackController.cancelStart(this);
+        if (!await this.device.stop()) {
+            throw new Error(`Could not confirm playback stopped on ${this.homepodId}`);
+        }
     }
 
     /*

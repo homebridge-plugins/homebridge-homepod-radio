@@ -6,11 +6,16 @@ import * as readline from 'readline';
 import { fileURLToPath } from 'url';
 import { getAudioDuration } from "audio-duration-lite";
 import * as fs from 'fs';
+import { stopPlaybackProcess } from './playbackProcess.js';
 
 const __filename = fileURLToPath(import.meta.url);
 
+export type WarmPlayResult = 'played' | 'unavailable' | 'failed' | 'ambiguous' | 'unsafe';
+
 interface PendingRequest {
-    resolve: (ok: boolean) => void;
+    id: string;
+    signal?: AbortSignal;
+    resolve: (result: WarmPlayResult) => void;
     timer: ReturnType<typeof setTimeout>;
 }
 
@@ -22,13 +27,16 @@ interface PendingRequest {
  * The worker is spawned once and kept alive; if it crashes it is restarted with
  * exponential backoff. Each play is a newline-delimited JSON request/response on
  * the worker's stdin/stdout (logs come back on stderr). When the worker is not
- * ready, `playFile()` resolves `false` so the caller can fall back to the
- * original per-press spawn path — behavior degrades gracefully.
+ * ready, an undispatched request can fall back to the per-press spawn path.
  */
 export class WarmPlayer {
     private worker: child.ChildProcess | undefined;
     private rl: readline.Interface | undefined;
     private ready = false;
+    private closed?: Promise<boolean>;
+    private retiring?: Promise<boolean>;
+    private unsafe = false;
+    private restartTimer?: ReturnType<typeof setTimeout>;
     private stopped = false;
     private restartDisabled = false;
 
@@ -39,7 +47,7 @@ export class WarmPlayer {
     private readonly MIN_PLAY_TIMEOUT_MS = 60 * 1000; // 60 seconds
 
     private nextId = 1;
-    private readonly pending = new Map<string, PendingRequest>();
+    private pending?: PendingRequest;
 
     private readonly scriptPath: string;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -56,7 +64,7 @@ export class WarmPlayer {
     }
 
     public start(): void {
-        if (this.stopped || this.restartDisabled || this.worker) {
+        if (this.stopped || this.restartDisabled || this.worker || this.retiring || this.unsafe) {
             return;
         }
 
@@ -73,6 +81,7 @@ export class WarmPlayer {
 
         this.logger.debug(`Starting warm worker (attempt ${this.startAttempts}/${this.MAX_START_ATTEMPTS}): python3 ${args.join(' ')}`);
 
+        this.restartTimer = undefined;
         this.worker = child.spawn('python3', args, { env: { ...process.env } });
 
         this.rl = readline.createInterface({ input: this.worker.stdout! });
@@ -86,19 +95,32 @@ export class WarmPlayer {
             this.logger.error(`Warm worker spawn error: ${err}`);
         });
 
-        this.worker.on('exit', (code, signal) => {
-            // Output warning only outside of startup ()
-            if (this.startAttempts === 0) {
-                this.logger.warn(`Warm worker exited code=${code} signal=${signal}`);
-            } else {
-                this.logger.debug(`Warm worker exited code=${code} signal=${signal}`);
-            }
+        // Writable errors can arrive after write() returns.
+        this.worker.stdin!.on('error', (err) => {
+            this.logger.warn(`Warm worker stdin error: ${err}`);
             this.ready = false;
-            this.rl?.close();
-            this.rl = undefined;
-            this.worker = undefined;
-            this.failAllPending();
-            this.scheduleRestart();
+            if (this.pending) {
+                void this.retire();
+            }
+        });
+
+        this.closed = new Promise((resolve) => {
+            this.worker!.once('close', (code, signal) => {
+                this.logger.debug(`Warm worker exited code=${code} signal=${signal}`);
+                this.ready = false;
+                this.rl?.close();
+                this.rl = undefined;
+                this.worker = undefined;
+                const clean = code === 0 && !signal;
+                if (!clean && this.pending) {
+                    this.markUnsafe();
+                }
+                this.settlePending(this.unsafe ? 'unsafe' : 'ambiguous');
+                resolve(clean);
+                if (!this.retiring) {
+                    this.scheduleRestart();
+                }
+            });
         });
     }
 
@@ -158,6 +180,10 @@ export class WarmPlayer {
             return;
         }
 
+        if (!msg || typeof msg !== 'object' || this.stopped || this.retiring) {
+            return;
+        }
+
         if (msg.event === 'ready') {
             this.ready = true;
             this.restartDelay = 1000; // healthy start resets backoff
@@ -166,22 +192,22 @@ export class WarmPlayer {
             return;
         }
 
-        if (msg.id !== undefined && msg.id !== null) {
-            const key = String(msg.id);
-            const pending = this.pending.get(key);
-            if (pending) {
-                clearTimeout(pending.timer);
-                this.pending.delete(key);
-                if (msg.ok === false && msg.error) {
-                    this.logger.warn(`Warm play failed: ${msg.error}`);
-                }
-                pending.resolve(msg.ok === true);
+        const pending = this.pending;
+        if (pending && String(msg.id) === pending.id && typeof msg.ok === 'boolean') {
+            if (!msg.ok && msg.error) {
+                this.logger.warn(`Warm play failed: ${msg.error}`);
+            }
+            if (msg.unsafe === true) {
+                this.markUnsafe();
+                this.settlePending('unsafe');
+            } else {
+                this.settlePending(msg.ok ? 'played' : msg.unavailable === true ? 'unavailable' : 'failed');
             }
         }
     }
 
     private scheduleRestart(): void {
-        if (this.stopped) {
+        if (this.stopped || this.unsafe || this.restartTimer) {
             return;
         }
         const nextAttempt = this.startAttempts + 1;
@@ -194,19 +220,20 @@ export class WarmPlayer {
         const delay = this.restartDelay;
         this.restartDelay = Math.min(this.restartDelay * 2, this.MAX_RESTART_DELAY);
         this.logger.debug(`Restarting warm worker in ${delay}ms (attempt ${nextAttempt}/${this.MAX_START_ATTEMPTS})`);
-        setTimeout(() => this.start(), delay);
+        this.restartTimer = setTimeout(() => this.start(), delay);
     }
 
-    private failAllPending(): void {
-        for (const pending of this.pending.values()) {
+    private settlePending(result: WarmPlayResult): void {
+        const pending = this.pending;
+        if (pending) {
             clearTimeout(pending.timer);
-            pending.resolve(false);
+            this.pending = undefined;
+            pending.resolve(result);
         }
-        this.pending.clear();
     }
 
     public isReady(): boolean {
-        return this.ready && !!this.worker;
+        return this.ready && !this.retiring && !this.unsafe && !!this.worker?.stdin?.writable;
     }
 
     private async getPlayDuration(filePath: string): Promise<number> {
@@ -238,64 +265,119 @@ export class WarmPlayer {
         return duration;
     }
 
-    /**
-     * Ask the warm worker to play a file. Resolves `true` on success, or `false`
-     * if the worker is unavailable or the play failed, so the caller can fall
-     * back to spawning stream.py.
-     */
-    public async playFile(filePath: string, volume: number, title: string): Promise<boolean> {
+    public async playFile(filePath: string, volume: number, title: string, signal?: AbortSignal): Promise<WarmPlayResult> {
+        const worker = this.worker;
+        if (this.stopped || signal?.aborted) {
+            return 'ambiguous';
+        }
+        if (this.unsafe) {
+            return 'unsafe';
+        }
+        if (this.retiring || this.pending) {
+            return 'ambiguous';
+        }
         if (!this.isReady()) {
-            return Promise.resolve(false);
+            return 'unavailable';
+        }
+
+        let playDuration = 0;
+        try {
+            const duration = await this.getPlayDuration(filePath);
+            if (Number.isFinite(duration)) {
+                playDuration = duration;
+            }
+        } catch (err) {
+            // A missing or unreadable entry must still reach Python's per-file retry loop.
+            this.debug(`Could not estimate warm playback duration for ${filePath}: ${err}`);
+        }
+
+        if (this.stopped || signal?.aborted) {
+            return 'ambiguous';
+        }
+        if (this.unsafe) {
+            return 'unsafe';
+        }
+        if (this.retiring || this.pending) {
+            return 'ambiguous';
+        }
+        if (worker !== this.worker || !this.isReady()) {
+            return 'unavailable';
         }
 
         const id = String(this.nextId++);
         const payload = JSON.stringify({ id, cmd: 'play', file: filePath, volume, title }) + '\n';
 
-        const playDuration = await this.getPlayDuration(filePath);
-
-        return new Promise<boolean>((resolve) => {
-            // Set minimu timeout of MIN_PLAY_TIMEOUT_MS
-            // Add a 10% headroom padding
+        return new Promise<WarmPlayResult>((resolve) => {
             const dynamicTimeout = Math.max(this.MIN_PLAY_TIMEOUT_MS, playDuration * 1000) * 1.1;
             this.logger.info(`Play duration: ${playDuration} seconds. Dynamic timeout: ${dynamicTimeout} milliseconds`);
 
             const timer = setTimeout(() => {
-                this.pending.delete(id);
                 this.logger.warn(`Warm play timed out for ${filePath}`);
-                resolve(false);
+                void this.retire();
             }, dynamicTimeout);
 
-            this.pending.set(id, { resolve, timer });
+            this.pending = { id, resolve, timer, signal };
 
             try {
-                this.worker!.stdin!.write(payload);
+                worker!.stdin!.write(payload);
             } catch (err) {
-                clearTimeout(timer);
-                this.pending.delete(id);
+                this.ready = false;
                 this.logger.warn(`Failed to write to warm worker: ${err}`);
-                resolve(false);
+                void this.retire();
             }
         });
     }
 
-    public stop(): void {
-        this.stopped = true;
-        this.ready = false;
-        this.failAllPending();
-        if (this.worker) {
-            try {
-                this.worker.stdin?.end();
-            } catch {
-                // ignore
-            }
-            try {
-                this.worker.kill('SIGTERM');
-            } catch {
-                // ignore
-            }
-            this.worker = undefined;
+    public async cancel(signal: AbortSignal): Promise<boolean> {
+        if (this.unsafe) {
+            return false;
         }
-        this.rl?.close();
-        this.rl = undefined;
+        if (this.pending?.signal === signal) {
+            return this.retire();
+        }
+        return true;
+    }
+
+    private markUnsafe(): void {
+        if (!this.unsafe) {
+            this.unsafe = true;
+            this.logger.error(`Warm playback cleanup could not be confirmed for ${this.homepodId}`);
+        }
+    }
+
+    private retire(): Promise<boolean> {
+        if (this.retiring) {
+            return this.retiring;
+        }
+        if (!this.worker || !this.closed) {
+            return Promise.resolve(!this.unsafe);
+        }
+
+        const worker = this.worker;
+        const closed = this.closed;
+        this.ready = false;
+        const hadPlayback = !!this.pending;
+        clearTimeout(this.pending?.timer);
+        // Set retiring before ending stdin so no subsequent response can
+        // authorize fallback while shutdown is in progress.
+        this.retiring = Promise.resolve().then(async () => {
+            const clean = await stopPlaybackProcess(worker, closed, this.logger, this.homepodId);
+            if (!clean && hadPlayback) {
+                this.markUnsafe();
+                this.settlePending('unsafe');
+            }
+            this.retiring = undefined;
+            if (!this.worker) {
+                this.scheduleRestart();
+            }
+            return clean && !this.unsafe;
+        });
+        return this.retiring;
+    }
+
+    public async stop(): Promise<boolean> {
+        this.stopped = true;
+        clearTimeout(this.restartTimer);
+        return this.retire();
     }
 }

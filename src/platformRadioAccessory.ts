@@ -97,7 +97,11 @@ export class HomepodRadioPlatformAccessory implements PlaybackStreamer {
     }
 
     async shutdownRequested(): Promise<void> {
-        await this.storeState();
+        try {
+            await this.storeState();
+        } finally {
+            await this.stopPlaying();
+        }
     }
 
     private async storeState() {
@@ -121,8 +125,10 @@ export class HomepodRadioPlatformAccessory implements PlaybackStreamer {
         this.platform.logger.info(
             `[${this.streamerName()}] Stopping playback - received stop request from ${source.streamerName()} `,
         );
-        await this.device.stop();
-        await this.storeState();
+        await this.stopDevice();
+        if (source !== this) {
+            await this.storeState();
+        }
     }
 
     streamerName(): string {
@@ -134,13 +140,20 @@ export class HomepodRadioPlatformAccessory implements PlaybackStreamer {
     }
 
     async startPlaying(): Promise<void> {
-        await this.playbackController.requestStop(this);
-        await this.playbackController.updateVolume(this.homepodId, this.radio.volume);
-        await this.device.playStream(this.radio.radioUrl, this.radio.trackName, this.radio.volume);
+        await this.playbackController.replace(this, this.homepodId, this.radio.volume, () => {
+            void this.device.playStream(this.radio.radioUrl, this.radio.trackName, this.radio.volume);
+        });
     }
 
     async stopPlaying(): Promise<void> {
-        await this.device.stop();
+        this.playbackController.cancelStart(this);
+        await this.stopDevice();
+    }
+
+    private async stopDevice(): Promise<void> {
+        if (!await this.device.stop()) {
+            throw new Error(`Could not confirm playback stopped on ${this.homepodId}`);
+        }
     }
 
     getMediaState(): CharacteristicValue {
@@ -157,7 +170,7 @@ export class HomepodRadioPlatformAccessory implements PlaybackStreamer {
     async setSpeakerOn(value: CharacteristicValue): Promise<void> {
         this.platform.logger.info(`[${this.streamerName()}] Triggered SET Speaker ON: ${value}`);
         if (!value) {
-            await this.device.stop();
+            await this.stopPlaying();
         } else {
             await this.startPlaying();
         }

@@ -1,6 +1,7 @@
 import { Logger } from 'homebridge';
 
 import { WarmPlayer } from './warmPlayer.js';
+import { stopPlaybackProcess } from './playbackProcess.js';
 
 import * as child from 'child_process';
 import * as path from 'path';
@@ -49,10 +50,12 @@ export class AirPlayDevice {
         'https://www.apple.com/v/apple-music/q/images/shared/og__ckjrh2mu8b2a_image.png';
 
     private streaming: child.ChildProcess | undefined;
-    private warmPlaying = false;
+    private warmPlayback?: AbortController;
     private lastSeen!: number;
     private heartbeat: ReturnType<typeof setInterval> | undefined;
-    private readonly stopRequested = new WeakSet<child.ChildProcess>();
+    private playbackClosed?: Promise<boolean>;
+    private stopping?: Promise<boolean>;
+    private unsafe = false;
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     private readonly debug: (message: string, ...parameters: any[]) => void;
@@ -112,22 +115,35 @@ export class AirPlayDevice {
         if (!this.validPlaybackVolume(volume, context)) {
             return false;
         }
-        // Prefer the shared warm worker (held pyatv connection) when available,
-        // falling back to the per-press spawn path below if it is down or fails.
-        if (this.warmPlayer && this.warmPlayer.isReady()) {
-            this.warmPlaying = true;
-            this.logger.info(`[${this.streamerName}] Started file streaming ${filePath} (warm)`);
+        if (this.isPlaying()) {
+            return false;
+        }
+        if (this.warmPlayer) {
+            const playback = new AbortController();
+            this.warmPlayback = playback;
             try {
-                const ok = await this.warmPlayer.playFile(filePath, volume, this.streamerName);
-                this.warmPlaying = false;
-                if (ok) {
+                const result = await this.warmPlayer.playFile(filePath, volume, this.streamerName, playback.signal);
+                if (result === 'unsafe') {
+                    this.unsafe = true;
+                }
+                if (playback.signal.aborted) {
+                    return false;
+                }
+                if (result === 'played') {
                     this.debug(`[${this.streamerName}] Finished file streaming ${filePath} (warm)`);
                     return true;
                 }
-                this.logger.warn(`[${this.streamerName}] Warm play failed, falling back to spawn`);
+                if (result !== 'unavailable') {
+                    return false;
+                }
+                this.debug(`[${this.streamerName}] Warm worker unavailable; using cold playback`);
             } catch (err) {
-                this.warmPlaying = false;
-                this.logger.warn(`[${this.streamerName}] Warm play error, falling back to spawn: ${err}`);
+                this.logger.warn(`[${this.streamerName}] Warm play error: ${err}`);
+                return false;
+            } finally {
+                if (this.warmPlayback === playback) {
+                    this.warmPlayback = undefined;
+                }
             }
         }
 
@@ -159,9 +175,11 @@ export class AirPlayDevice {
         if (!this.validPlaybackVolume(volume, context)) {
             return false;
         }
+        if (this.isPlaying() && !await this.stop()) {
+            return false;
+        }
         if (this.isPlaying()) {
-            this.endStreaming();
-            this.logger.info(`[${this.streamerName}] Previous streaming finished`);
+            return false;
         }
 
         // create pipe for the command:
@@ -228,7 +246,11 @@ export class AirPlayDevice {
     ): child.ChildProcess | undefined {
         let playback: child.ChildProcessWithoutNullStreams;
         try {
-            playback = child.spawn('python3', args, { cwd: this.pluginPath, env: { ...process.env } });
+            playback = child.spawn('python3', args, {
+                cwd: this.pluginPath,
+                detached: true,
+                env: { ...process.env, HOMEPOD_RADIO_MANAGED_PLAYBACK: '1' },
+            });
         } catch (err) {
             this.logger.error(`[${this.streamerName}] Could not launch Python for ${context}: ${err}`);
             return undefined;
@@ -257,19 +279,28 @@ export class AirPlayDevice {
                 this.logger.info(`[${this.streamerName}] Started ${context}`);
             }
         });
+        playback.stdin?.on('error', (err) => {
+            this.debug(`[${this.streamerName}] Playback input closed: ${err}`);
+        });
         playback.on('error', (err) => {
             processError ??= err;
-            this.clearPlayback(playback);
         });
-        playback.once('exit', () => this.clearPlayback(playback));
         // Close follows exit/error and includes any diagnostics still in the pipes.
-        playback.once('close', (code, signal) => {
-            this.clearPlayback(playback);
-            const stopped = signal === 'SIGKILL' && this.stopRequested.has(playback);
-            if (processError || (!stopped && (signal || code !== 0))) {
-                const reason = processError ? processError.message : signal ? `signal ${signal}` : `exit code ${code}`;
-                this.logger.error(`[${this.streamerName}] Python failed for ${context} (${reason})` + diagnostics.suffix());
-            }
+        this.playbackClosed = new Promise((resolve) => {
+            playback.once('close', (code, signal) => {
+                const neverStarted = !!processError && playback.pid === undefined;
+                // Python reserves exit code 3 for incomplete receiver cleanup.
+                const clean = neverStarted || (!signal && (code === 0 || code === 1 || code === 2));
+                if (!clean) {
+                    this.unsafe = true;
+                }
+                this.clearPlayback(playback);
+                if (processError || signal || code !== 0) {
+                    const reason = processError ? processError.message : signal ? `signal ${signal}` : `exit code ${code}`;
+                    this.logger.error(`[${this.streamerName}] Python failed for ${context} (${reason})` + diagnostics.suffix());
+                }
+                resolve(clean);
+            });
         });
         return playback;
     }
@@ -279,8 +310,9 @@ export class AirPlayDevice {
             const title = await this.getPlaybackTitle();
             this.debug(`[${this.streamerName}] Received from device: ${this.homepodId}; Title: ${title}`);
             if (this.streaming === playback) {
-                this.endStreaming();
-                this.logger.info(`[${this.streamerName}] Streaming finished - restart canceled`);
+                if (await this.stop()) {
+                    this.logger.info(`[${this.streamerName}] Streaming finished - restart canceled`);
+                }
             }
         } catch (err) {
             if (this.streaming === playback) {
@@ -297,40 +329,42 @@ export class AirPlayDevice {
         }
     }
 
-    private endStreaming(): void {
-        this.warmPlaying = false;
-        const playback = this.streaming;
-        if (!playback) {
-            return;
-        }
-        this.clearPlayback(playback);
-        if (playback.pid === undefined) {
-            return;
-        }
-
-        this.stopRequested.add(playback);
-        try {
-            process.kill(playback.pid, 'SIGKILL');
-        } catch (err) {
-            this.stopRequested.delete(playback);
-            if ((err as NodeJS.ErrnoException).code !== 'ESRCH') {
-                this.logger.error(`[${this.streamerName}] Error stopping playback on ${this.homepodId}: ${err}`);
-            }
-        }
-    }
-
     public async stop(): Promise<boolean> {
-        if (!this.isPlaying()) {
-            this.debug(`[${this.streamerName}] Trying to stop stopped process!`);
+        if (this.stopping) {
+            return this.stopping;
+        }
+        if (this.unsafe) {
+            return false;
+        }
+
+        const warm = this.warmPlayback;
+        const playback = this.streaming;
+        const closed = this.playbackClosed;
+        if (!warm && !playback) {
             return true;
         }
 
-        this.endStreaming();
-        this.logger.info(`[${this.streamerName}] Streaming finished - stop requested`);
-        return true;
+        warm?.abort();
+        clearInterval(this.heartbeat);
+        this.heartbeat = undefined;
+        this.stopping = Promise.resolve().then(async () => {
+            const clean = warm
+                ? await this.warmPlayer!.cancel(warm.signal)
+                : await stopPlaybackProcess(playback!, closed!, this.logger, this.homepodId, true);
+            if (clean) {
+                this.warmPlayback = undefined;
+                this.logger.info(`[${this.streamerName}] Streaming finished - stop requested`);
+            } else {
+                this.unsafe = true;
+                this.logger.error(`[${this.streamerName}] Could not confirm playback stopped on ${this.homepodId}`);
+            }
+            this.stopping = undefined;
+            return clean;
+        });
+        return this.stopping;
     }
 
     public isPlaying(): boolean {
-        return !!this.streaming || this.warmPlaying;
+        return this.unsafe || !!this.stopping || !!this.streaming || !!this.warmPlayback;
     }
 }

@@ -16,6 +16,10 @@ Protocol (newline-delimited JSON; one object per line):
     stdout  {"event": "ready"}                       (once, after startup)
             {"id": "<id>", "ok": true}
             {"id": "<id>", "ok": false, "error": "..."}
+            {"id": "<id>", "ok": false, "unavailable": true, "error": "..."}
+                (connection failed before volume or playback was attempted)
+            {"id": "<id>", "ok": false, "unsafe": true, "error": "..."}
+                (receiver cleanup could not be confirmed; worker exits)
 
 All human-readable logging goes to **stderr** so that stdout stays a clean
 protocol channel. ``volume`` of 0 (or missing) means "do not change volume",
@@ -33,6 +37,10 @@ try:
     import pyatv
     from pyatv.const import Protocol
     from pyatv.interface import MediaMetadata
+    from playback_errors import FILE_PLAYBACK_ERRORS, MAX_ATTEMPTS, is_recoverable
+    from playback_lifecycle import (
+        ReceiverCleanupError, close_receiver, playback_input, stream_with_receiver_cleanup,
+    )
     _PYATV_IMPORT_ERROR = None
 except ImportError as ex:
     pyatv = None
@@ -50,6 +58,10 @@ def _out(obj) -> None:
     sys.stdout.flush()
 
 
+class DeviceUnavailable(Exception):
+    """The warm worker could not establish a connection before playback."""
+
+
 class WarmConnection:
     """Owns a single, reused pyatv connection to the target device."""
 
@@ -57,7 +69,7 @@ class WarmConnection:
         self.identifier = identifier
         self.loop = loop
         self.atv = None
-        self._lock = asyncio.Lock()
+        self.stopping = False
 
     async def _scan(self):
         # Mirror stream.py: scan by 12-hex id / MAC first, else by RAOP name.
@@ -74,7 +86,7 @@ class WarmConnection:
             found = await pyatv.scan(self.loop, protocol=Protocol.RAOP, timeout=5)
             atvs = [a for a in found if a.name == self.identifier]
         if not atvs:
-            raise RuntimeError("device not found: %s" % self.identifier)
+            raise DeviceUnavailable("device not found: %s" % self.identifier)
         return atvs[0]
 
     async def ensure_connected(self):
@@ -86,13 +98,10 @@ class WarmConnection:
         _LOGGER.info("connected; holding connection warm")
         return self.atv
 
-    def close(self) -> None:
+    async def close(self) -> None:
         if self.atv is not None:
-            try:
-                self.atv.close()
-            except Exception:  # noqa: BLE001 - best-effort teardown
-                pass
-            self.atv = None
+            atv, self.atv = self.atv, None
+            await close_receiver(atv)
 
     async def _expand(self, file_path: str):
         # Mirror stream.py m3u/m3u8 handling so warm playback matches spawn.
@@ -109,87 +118,167 @@ class WarmConnection:
             ]
         return [file_path]
 
-    async def play(self, file_path: str, volume, title: str) -> None:
-        """Stream a file (or m3u) on the warm connection, reconnecting once on error."""
-        async with self._lock:
-            last_err = None
-            for attempt in (1, 2):
-                try:
-                    atv = await self.ensure_connected()
-                    if volume and int(volume) > 0:
-                        try:
-                            await atv.audio.set_volume(float(volume))
-                        except Exception as ex:  # noqa: BLE001
-                            _LOGGER.warning("set_volume(%s) failed: %s", volume, ex)
-                    metadata = MediaMetadata(title=title, album=title, artist=None, artwork=None)
-                    for song in await self._expand(file_path):
-                        _LOGGER.info("streaming %s (attempt %d)", song, attempt)
-                        await atv.stream.stream_file(song, metadata)
-                    _LOGGER.info("finished streaming %s", file_path)
-                    return
-                except Exception as ex:  # noqa: BLE001
-                    last_err = ex
-                    _LOGGER.error("stream attempt %d failed: %s", attempt, ex)
-                    self.close()  # force a fresh connect on retry
-            raise last_err if last_err is not None else RuntimeError("play failed")
+    async def play(self, file_path: str, volume, title: str) -> bool:
+        """Play each entry independently on the same volume-checked connection."""
+        finished = False
+        try:
+            try:
+                atv = await self.ensure_connected()
+            except FILE_PLAYBACK_ERRORS as ex:
+                if self.stopping or not is_recoverable(ex):
+                    raise
+                raise DeviceUnavailable(str(ex)) from ex
 
+            if self.stopping:
+                raise asyncio.CancelledError()
+            if volume > 0:
+                for attempt in range(1, MAX_ATTEMPTS + 1):
+                    try:
+                        await atv.audio.set_volume(float(volume))
+                        if self.stopping:
+                            raise asyncio.CancelledError()
+                        break
+                    except FILE_PLAYBACK_ERRORS as ex:
+                        if self.stopping or not is_recoverable(ex):
+                            raise
+                        _LOGGER.error("set_volume(%s) attempt %d/%d failed: %s",
+                                      volume, attempt, MAX_ATTEMPTS, ex)
+                else:
+                    _LOGGER.error("Playback aborted: could not set requested volume to %s", volume)
+                    return False
 
-async def _read_line(loop: asyncio.AbstractEventLoop) -> str:
-    # Blocking stdin read offloaded to a thread so the asyncio loop stays free.
-    return await loop.run_in_executor(None, sys.stdin.readline)
+            metadata = MediaMetadata(title=title, album=title, artist=None, artwork=None)
+            songs = await self._expand(file_path)
+            failed_files = 0
+            for song in songs:
+                for attempt in range(1, MAX_ATTEMPTS + 1):
+                    _LOGGER.info("streaming %s (attempt %d/%d)", song, attempt, MAX_ATTEMPTS)
+                    try:
+                        await stream_with_receiver_cleanup(atv.stream.stream_file, song, metadata)
+                        if self.stopping:
+                            raise asyncio.CancelledError()
+                        break
+                    except FILE_PLAYBACK_ERRORS as ex:
+                        if self.stopping or not is_recoverable(ex):
+                            raise
+                        _LOGGER.error("File streaming attempt %d/%d failed for %s: %s",
+                                      attempt, MAX_ATTEMPTS, song, ex)
+                else:
+                    failed_files += 1
+                    continue
+                await asyncio.sleep(1)
+
+            if failed_files:
+                _LOGGER.error("File playback finished with failures: %d/%d files failed",
+                              failed_files, len(songs))
+                return False
+            finished = True
+            _LOGGER.info("finished streaming %s", file_path)
+            return True
+        finally:
+            if not finished:
+                await self.close()
 
 
 async def main_async(identifier: str) -> None:
-    loop = asyncio.get_running_loop()
-    conn = WarmConnection(identifier, loop)
-
-    # Best-effort warmup; a failure here is non-fatal because the first play
-    # will retry the scan/connect itself.
+    conn = WarmConnection(identifier, asyncio.get_running_loop())
     try:
-        await conn.ensure_connected()
-    except Exception as ex:  # noqa: BLE001
-        _LOGGER.warning("initial warmup failed (will retry on first play): %s", ex)
+        async with playback_input() as reader:
+            await serve(conn, reader)
+    finally:
+        await conn.close()
 
-    _out({"event": "ready"})
 
-    while True:
-        line = await _read_line(loop)
-        if line == "":  # EOF: parent closed our stdin
-            _LOGGER.info("stdin closed, exiting")
-            break
-        line = line.strip()
-        if not line:
-            continue
+async def serve(conn: WarmConnection, reader: asyncio.StreamReader) -> None:
+    # Read concurrently with warmup and playback so closing stdin can cancel
+    # either. Node does not dispatch until ready and never queues a second play.
+    read = asyncio.create_task(reader.readline())
+    warmup = asyncio.create_task(conn.ensure_connected())
+    play = None
+    try:
+        done, _ = await asyncio.wait({read, warmup}, return_when=asyncio.FIRST_COMPLETED)
+        if read in done and (not read.result() or reader.at_eof()):
+            return
         try:
-            msg = json.loads(line)
-        except Exception:  # noqa: BLE001
-            _LOGGER.warning("ignoring non-JSON line: %s", line)
-            continue
+            await warmup
+        except Exception as ex:
+            _LOGGER.warning("initial warmup failed (will retry on first play): %s", ex)
+        _out({"event": "ready"})
 
-        req_id = msg.get("id")
-        cmd = msg.get("cmd")
+        while True:
+            waiting = {read, play} if play is not None else {read}
+            done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
 
-        if cmd == "ping":
-            _out({"id": req_id, "ok": True, "pong": True})
-            continue
+            if read in done and (not read.result() or reader.at_eof()):
+                _LOGGER.info("stdin closed, exiting")
+                break
 
-        if cmd == "play":
-            file_path = msg.get("file")
-            volume = msg.get("volume", 0)
-            title = msg.get("title") or (os.path.basename(file_path) if file_path else "")
-            if not file_path:
-                _out({"id": req_id, "ok": False, "error": "missing file"})
-                continue
+            if play in done:
+                play.result()
+                play = None
+
+            if read in done:
+                line = read.result()
+                read = asyncio.create_task(reader.readline())
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    _LOGGER.warning("ignoring non-JSON line: %s", line.strip())
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+
+                req_id = msg.get("id")
+                cmd = msg.get("cmd")
+                if cmd == "ping":
+                    _out({"id": req_id, "ok": True, "pong": True})
+                elif cmd != "play":
+                    _out({"id": req_id, "ok": False, "error": "unknown cmd: %s" % cmd})
+                elif play is not None:
+                    _out({"id": req_id, "ok": False, "error": "worker busy"})
+                else:
+                    play = asyncio.create_task(handle_play(conn, msg))
+    finally:
+        read.cancel()
+        if not warmup.done():
+            warmup.cancel()
             try:
-                await conn.play(file_path, volume, title)
-                _out({"id": req_id, "ok": True})
-            except Exception as ex:  # noqa: BLE001
-                _out({"id": req_id, "ok": False, "error": str(ex)})
-            continue
+                await warmup
+            except asyncio.CancelledError:
+                pass
+        if play is not None:
+            conn.stopping = True
+            play.cancel()
+            try:
+                await play
+            except asyncio.CancelledError:
+                pass
 
-        _out({"id": req_id, "ok": False, "error": "unknown cmd: %s" % cmd})
 
-    conn.close()
+async def handle_play(conn: WarmConnection, msg: dict) -> None:
+    req_id = msg.get("id")
+    file_path = msg.get("file")
+    volume = msg.get("volume", 0)
+    title = msg.get("title") or (os.path.basename(file_path) if file_path else "")
+    if not file_path:
+        _out({"id": req_id, "ok": False, "error": "missing file"})
+        return
+    try:
+        ok = await conn.play(file_path, volume, title)
+    except DeviceUnavailable as ex:
+        _out({"id": req_id, "ok": False, "unavailable": True, "error": str(ex)})
+    except ReceiverCleanupError as ex:
+        _out({"id": req_id, "ok": False, "unsafe": True, "error": str(ex)})
+        raise
+    except Exception as ex:
+        if conn.stopping:
+            # An unsuccessful teardown must prevent a clean worker exit.
+            raise
+        if not is_recoverable(ex):
+            _LOGGER.exception("Unexpected failure playing %s", file_path)
+        _out({"id": req_id, "ok": False, "error": str(ex)})
+    else:
+        _out({"id": req_id, "ok": ok})
 
 
 def main() -> None:
@@ -210,10 +299,7 @@ def main() -> None:
         _LOGGER.error("Required dependency 'pyatv' was not found. Install it with: pip3 install pyatv")
         sys.exit(1)
 
-    try:
-        asyncio.run(main_async(args.id))
-    except KeyboardInterrupt:
-        pass
+    asyncio.run(main_async(args.id))
 
 
 if __name__ == "__main__":

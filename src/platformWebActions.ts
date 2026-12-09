@@ -47,7 +47,7 @@ export class HomepodRadioPlatformWebActions implements PlaybackStreamer {
     }
 
     isPlaying(): boolean {
-        return false;
+        return this.device.isPlaying();
     }
 
     async startPlaying(): Promise<void> {
@@ -55,16 +55,18 @@ export class HomepodRadioPlatformWebActions implements PlaybackStreamer {
     }
 
     async stopPlaying(): Promise<void> {
-        return Promise.resolve();
+        this.playbackController.cancelStart(this);
+        await this.stopRequested();
     }
 
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    async stopRequested(source: PlaybackStreamer): Promise<void> {
-        return Promise.resolve();
+    async stopRequested(): Promise<void> {
+        if (!await this.device.stop()) {
+            throw new Error(`Could not confirm playback stopped on ${this.config.homepodId}`);
+        }
     }
 
     async shutdownRequested(): Promise<void> {
-        return Promise.resolve();
+        await this.stopPlaying();
     }
 
     async platformLaunched(): Promise<void> {
@@ -137,15 +139,19 @@ export class HomepodRadioPlatformWebActions implements PlaybackStreamer {
 
             const volume: number = (webAction.extra) ? webAction.extra : 0;
 
-            await this.playbackController.requestStop(this);
-            await this.playbackController.updateVolume(this.config.homepodId, volume);
+            try {
+                const started = await this.playbackController.replace(this, this.config.homepodId, volume, () => {
+                    void this.device.playFile(filePath, volume);
+                });
+                if (!started) {
+                    return { error: true, message: 'Playback request was superseded or stopped.' };
+                }
+            } catch (err) {
+                return { error: true, message: String(err) };
+            }
             const message = `Requested file playback: ${filePath}`;
             this.logger.info(message);
-            await this.device.playFile(filePath, volume);
-            return {
-                error: false,
-                message: message,
-            };
+            return { error: false, message };
         }
         // falls through
         case WebActionType.Unsupported:

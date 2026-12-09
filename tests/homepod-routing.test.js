@@ -82,7 +82,7 @@ test('only selected pairings are published; playback and warm workers are isolat
     const volumes = [];
     t.mock.method(AirPlayDevice.prototype, 'playFile', async function () { plays.push(this.homepodId); return true; });
     t.mock.method(AirPlayDevice.prototype, 'playStream', async function () { plays.push(this.homepodId); });
-    t.mock.method(AirPlayDevice.prototype, 'stop', async function () { stops.push(this.homepodId); });
+    t.mock.method(AirPlayDevice.prototype, 'stop', async function () { stops.push(this.homepodId); return true; });
     t.mock.method(AirPlayDevice.prototype, 'setVolume', async function () { volumes.push(this.homepodId); });
     const { platform, published, shutdown } = await launch(t, {
         homepodId: 'A', enableVolumeControl: true,
@@ -108,7 +108,7 @@ test('only selected pairings are published; playback and warm workers are isolat
     stops.length = 0;
     await a.streamers.find((s) => s.radio).startPlaying();
     assert.deepEqual(plays, ['B', 'A']);
-    assert.deepEqual(stops, ['A']);
+    assert.deepEqual(stops, ['A', 'A', 'A']);
     const volume = new HomepodVolumeAccessory(platform, new Accessory('B Volume', 'volume'), 'B');
     await volume.setCurrentVolume(40);
     await volume.volumeUpdated('A', 60);
@@ -184,7 +184,7 @@ test('HTTP playback targets the default and stops only its content; HTTP can be 
     const plays = [];
     const stops = [];
     t.mock.method(AirPlayDevice.prototype, 'playFile', async function () { plays.push(this.homepodId); return true; });
-    t.mock.method(AirPlayDevice.prototype, 'stop', async function () { stops.push(this.homepodId); });
+    t.mock.method(AirPlayDevice.prototype, 'stop', async function () { stops.push(this.homepodId); return true; });
     const { platform, shutdown } = await launch(t, {
         homepodId: 'A', mediaPath: dir, keepConnectionWarm: false,
         radios: [{ ...radio, homepodIds: ['A', 'B'] }],
@@ -194,7 +194,7 @@ test('HTTP playback targets the default and stops only its content; HTTP can be 
         error: false, message: `Requested file playback: ${join(dir, 'podcast.mp3')}`,
     });
     assert.deepEqual(plays, ['A']);
-    assert.deepEqual(stops, ['A']);
+    assert.deepEqual(stops, ['A', 'A']);
     shutdown();
     const disabled = await launch(t, { httpPort: 0, radios: [{ ...radio, homepodIds: ['B'] }] });
     assert.equal(disabled.platform.httpService.handler, undefined);
@@ -207,7 +207,7 @@ test('HTTP playback reports a missing file without interrupting the active radio
     let playing = false;
     t.mock.method(AirPlayDevice.prototype, 'playStream', async () => { playing = true; });
     t.mock.method(AirPlayDevice.prototype, 'isPlaying', () => playing);
-    const stop = t.mock.method(AirPlayDevice.prototype, 'stop', async () => { playing = false; });
+    const stop = t.mock.method(AirPlayDevice.prototype, 'stop', async () => { playing = false; return true; });
     const playFile = t.mock.method(AirPlayDevice.prototype, 'playFile', async () => true);
     const { platform, shutdown } = await launch(t, {
         homepodId: 'A', mediaPath: dir, keepConnectionWarm: false, radios: [radio],
