@@ -181,13 +181,45 @@ test('HTTP playback targets the default and stops only its content; HTTP can be 
         radios: [{ ...radio, homepodIds: ['A', 'B'] }],
     });
     const result = await platform.httpService.handler('/play/podcast.mp3/40');
-    assert.equal(result.error, false);
+    assert.deepEqual(result, {
+        error: false, message: `Requested file playback: ${join(dir, 'podcast.mp3')}`,
+    });
     assert.deepEqual(plays, ['A']);
     assert.deepEqual(stops, ['A']);
     shutdown();
     const disabled = await launch(t, { httpPort: 0, radios: [{ ...radio, homepodIds: ['B'] }] });
     assert.equal(disabled.platform.httpService.handler, undefined);
     disabled.shutdown();
+});
+
+test('HTTP playback reports a missing file without interrupting the active radio', async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'homepod-missing-file-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    let playing = false;
+    t.mock.method(AirPlayDevice.prototype, 'playStream', async () => { playing = true; });
+    t.mock.method(AirPlayDevice.prototype, 'isPlaying', () => playing);
+    const stop = t.mock.method(AirPlayDevice.prototype, 'stop', async () => { playing = false; });
+    const playFile = t.mock.method(AirPlayDevice.prototype, 'playFile', async () => true);
+    const { platform, shutdown } = await launch(t, {
+        homepodId: 'A', mediaPath: dir, keepConnectionWarm: false, radios: [radio],
+    });
+    t.after(shutdown);
+    const controller = platform.playbackControllers.get('A');
+    const activeRadio = controller.streamers.find((streamer) => streamer.radio);
+    await activeRadio.startPlaying();
+    assert.equal(activeRadio.isPlaying(), true);
+    const requestStop = t.mock.method(controller, 'requestStop');
+    const updateVolume = t.mock.method(controller, 'updateVolume');
+    const stopCalls = stop.mock.callCount();
+
+    assert.deepEqual(await platform.httpService.handler('/play/missing.mp3/40'), {
+        error: true, message: `File does not exist: ${join(dir, 'missing.mp3')}`,
+    });
+    assert.equal(requestStop.mock.callCount(), 0);
+    assert.equal(updateVolume.mock.callCount(), 0);
+    assert.equal(stop.mock.callCount(), stopCalls);
+    assert.equal(playFile.mock.callCount(), 0);
+    assert.equal(activeRadio.isPlaying(), true);
 });
 
 test('playback controller waits for asynchronous stop operations', async () => {

@@ -130,17 +130,17 @@ export class HomepodRadioPlatformWebActions implements PlaybackStreamer {
 
             if (!fileFound) {
                 return {
-                    error: false,
+                    error: true,
                     message: `File does not exist: ${filePath}`,
                 };
             }
 
             const volume: number = (webAction.extra) ? webAction.extra : 0;
 
-            const message = `Started playing file: ${filePath}`;
-            this.logger.info(message);
             await this.playbackController.requestStop(this);
             await this.playbackController.updateVolume(this.config.homepodId, volume);
+            const message = `Requested file playback: ${filePath}`;
+            this.logger.info(message);
             await this.device.playFile(filePath, volume);
             return {
                 error: false,
