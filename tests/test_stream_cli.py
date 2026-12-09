@@ -48,7 +48,7 @@ class StreamCliTests(unittest.TestCase):
         with patch.object(sys, "argv", arguments), \
                 patch.object(stream.AtvWrapper, "connect", AsyncMock(return_value=True)), \
                 patch.object(stream.AtvWrapper, "close") as close, \
-                patch.object(stream.AtvStreamer, "internal_stream_file", new_callable=AsyncMock) as play:
+                patch.object(stream.AtvStreamer, "internal_stream_file", new_callable=AsyncMock, return_value=0) as play:
             self.assertEqual(stream.main(), 0)
             play.assert_awaited_once()
             close.assert_called_once()
@@ -137,35 +137,90 @@ class StreamOperationTests(unittest.TestCase):
         self.spawn.assert_not_awaited()
 
     def test_playlist_retries_only_the_current_file_and_advances_on_success(self):
-        self.check_playlist_retries(later_file_succeeds=True)
-
-    def test_playlist_stops_when_current_file_exhausts_attempts(self):
-        self.check_playlist_retries(later_file_succeeds=False)
-
-    def check_playlist_retries(self, *, later_file_succeeds):
         unavailable = RuntimeError("receiver unavailable")
-        outcomes = [None, unavailable, unavailable]
-        outcomes.extend([None, None] if later_file_succeeds else [unavailable])
-        self.device.stream.stream_file.side_effect = outcomes
+        self.check_playlist(
+            [None, unavailable, unavailable, None, None],
+            ["first.mp3"] + ["second.mp3"] * 3 + ["third.mp3"],
+            successful_files=3,
+        )
 
+    def test_playlist_continues_after_middle_file_exhausts_attempts(self):
+        unavailable = RuntimeError("receiver unavailable")
+        self.check_playlist(
+            [None, unavailable, unavailable, unavailable, None],
+            ["first.mp3"] + ["second.mp3"] * 3 + ["third.mp3"],
+            successful_files=2, failed_files=("second.mp3",),
+        )
+
+    def test_playlist_reports_multiple_failures(self):
+        unavailable = RuntimeError("receiver unavailable")
+        self.check_playlist(
+            [unavailable] * 6 + [None],
+            ["first.mp3"] * 3 + ["second.mp3"] * 3 + ["third.mp3"],
+            successful_files=1, failed_files=("first.mp3", "second.mp3"),
+        )
+
+    def test_playlist_reports_all_failures(self):
+        unavailable = RuntimeError("receiver unavailable")
+        self.check_playlist(
+            [unavailable] * 9,
+            ["first.mp3"] * 3 + ["second.mp3"] * 3 + ["third.mp3"] * 3,
+            successful_files=0, failed_files=("first.mp3", "second.mp3", "third.mp3"),
+        )
+
+    def test_single_file_exhaustion_returns_one(self):
+        self.device.stream.stream_file.side_effect = RuntimeError("receiver unavailable")
+        with self.assertLogs(stream._LOGGER, level="ERROR") as logs:
+            self.assertEqual(self.run_operation("--file", "sample.mp3"), 1)
+        self.assertEqual(
+            [attempt.args[0] for attempt in self.device.stream.stream_file.await_args_list],
+            ["sample.mp3"] * 3,
+        )
+        self.assertIn("attempt 3/3 failed for sample.mp3: receiver unavailable", logs.output[-2])
+        self.assertIn("1/1 files failed", logs.output[-1])
+        self.device.close.assert_called_once()
+
+    def test_playlist_cancellation_stops_playback_and_closes_device(self):
+        self.device.stream.stream_file.side_effect = [
+            None, RuntimeError("receiver unavailable"), asyncio.CancelledError(),
+        ]
         with TemporaryDirectory() as directory:
             playlist = Path(directory) / "tracks.m3u"
             playlist.write_text("first.mp3\nsecond.mp3\nthird.mp3\n", encoding="utf-8")
             with patch.object(stream.asyncio, "sleep", new_callable=AsyncMock) as sleep, \
                     self.assertLogs(stream._LOGGER, level="ERROR") as logs:
-                self.assertEqual(
-                    self.run_operation("--file", str(playlist)), 0 if later_file_succeeds else 1,
-                )
-            expected_files = ["first.mp3"] + ["second.mp3"] * 3
-            if later_file_succeeds:
-                expected_files.append("third.mp3")
+                with self.assertRaises(asyncio.CancelledError):
+                    self.run_operation("--file", str(playlist))
             self.assertEqual(
                 [attempt.args[0] for attempt in self.device.stream.stream_file.await_args_list],
-                [str(Path(directory) / filename) for filename in expected_files],
+                [str(playlist.parent / name) for name in ("first.mp3", "second.mp3", "second.mp3")],
             )
-        self.assertEqual(sleep.await_args_list, [call(1)] * (3 if later_file_succeeds else 1))
-        last_failure = 2 if later_file_succeeds else 3
-        self.assertIn(f"ATV file streaming attempt {last_failure}/3 failed", "\n".join(logs.output))
+        sleep.assert_awaited_once_with(1)
+        self.assertEqual(len(logs.output), 1)
+        self.device.close.assert_called_once()
+
+    def check_playlist(self, outcomes, expected_files, *, successful_files, failed_files=()):
+        self.device.stream.stream_file.side_effect = outcomes
+        with TemporaryDirectory() as directory:
+            playlist = Path(directory) / "tracks.m3u"
+            playlist.write_text("first.mp3\nsecond.mp3\nthird.mp3\n", encoding="utf-8")
+            with patch.object(stream.asyncio, "sleep", new_callable=AsyncMock) as sleep, \
+                    self.assertLogs(stream._LOGGER, level="ERROR") as logs:
+                self.assertEqual(self.run_operation("--file", str(playlist)), int(bool(failed_files)))
+            self.assertEqual(
+                [attempt.args[0] for attempt in self.device.stream.stream_file.await_args_list],
+                [str(playlist.parent / name) for name in expected_files],
+            )
+            messages = "\n".join(logs.output)
+            for filename in failed_files:
+                self.assertIn(
+                    f"attempt 3/3 failed for {playlist.parent / filename}: receiver unavailable",
+                    messages,
+                )
+        self.assertEqual(sleep.await_args_list, [call(1)] * successful_files)
+        self.assertEqual(messages.count("files failed"), int(bool(failed_files)))
+        if failed_files:
+            self.assertIn(f"{len(failed_files)}/3 files failed", logs.output[-1])
         self.device.close.assert_called_once()
 
     def test_radio_succeeds_on_third_attempt(self):

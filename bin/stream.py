@@ -415,12 +415,11 @@ class AtvStreamer:
                 return 1
             self.logger.info(f"* Starting to stream {file_path} ",)
             metadata = await self.prepare_metadata(stream_config)
-            await self.internal_stream_file(file_path, metadata)
-            return 0
+            return await self.internal_stream_file(file_path, metadata)
         finally:
             self.atv.close()
 
-    async def internal_stream_file(self, file_path: str, metadata: MediaMetadata) -> None:
+    async def internal_stream_file(self, file_path: str, metadata: MediaMetadata) -> int:
         if file_path.endswith((".m3u", ".m3u8")):
             audio_folder = os.path.dirname(file_path)
             with open(file_path, 'r', encoding='UTF-8') as playlist_file:
@@ -428,6 +427,7 @@ class AtvStreamer:
         else:
             song_files = [file_path]
 
+        failed_files = 0
         for song_path in song_files:
             for attempt in range(1, _MAX_ATTEMPTS + 1):
                 self.logger.info(f"Playing {song_path} (attempt {attempt}/{_MAX_ATTEMPTS})")
@@ -437,9 +437,16 @@ class AtvStreamer:
                 except Exception as ex:
                     self.logger.error(
                         f"ATV file streaming attempt {attempt}/{_MAX_ATTEMPTS} failed for {song_path}: {ex}")
-                    if attempt == _MAX_ATTEMPTS:
-                        raise
+            else:
+                failed_files += 1
+                continue
             await asyncio.sleep(1)
+
+        if failed_files:
+            self.logger.error(
+                f"File playback finished with failures: {failed_files}/{len(song_files)} files failed")
+            return 1
+        return 0
 
     async def filter_filenames(self, audio_folder, filenames = []):
         filtered_filenames = [
