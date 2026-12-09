@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
@@ -92,14 +93,15 @@ class StreamOperationTests(unittest.TestCase):
         with patch.object(sys, "argv", ["stream.py", "--id", "test-device", *arguments]):
             return stream.main()
 
-    def test_playback_succeeds_after_requested_volume_retry(self):
+    def test_playback_succeeds_after_requested_volume_succeeds_on_third_attempt(self):
         for arguments in (("--stream_url", "http://radio"), ("--file", "sample.mp3")):
             with self.subTest(arguments=arguments):
                 self.device.reset_mock()
-                self.device.audio.set_volume.side_effect = [RuntimeError("volume unavailable"), None]
+                unavailable = RuntimeError("volume unavailable")
+                self.device.audio.set_volume.side_effect = [unavailable, unavailable, None]
 
                 async def play(*args):
-                    self.assertEqual(self.device.audio.set_volume.await_args_list, [call(20)] * 2)
+                    self.assertEqual(self.device.audio.set_volume.await_args_list, [call(20)] * 3)
 
                 self.device.stream.stream_file.side_effect = play
                 with self.assertLogs(stream._LOGGER, level="ERROR"):
@@ -115,9 +117,9 @@ class StreamOperationTests(unittest.TestCase):
                 with self.assertLogs(stream._LOGGER, level="ERROR") as logs:
                     self.assertEqual(self.run_operation(*arguments, "--volume", "20"), 1)
                 messages = "\n".join(logs.output)
-                self.assertIn("failed to set volume, error: volume unavailable", messages)
+                self.assertIn("ATV set volume attempt 3/3 failed: volume unavailable", messages)
                 self.assertIn("Playback aborted: could not set requested volume to 20", messages)
-                self.assertEqual(self.device.audio.set_volume.await_args_list, [call(20)] * 4)
+                self.assertEqual(self.device.audio.set_volume.await_args_list, [call(20)] * 3)
                 self.device.stream.stream_file.assert_not_awaited()
                 self.spawn.assert_not_awaited()
                 self.device.close.assert_called_once()
@@ -134,12 +136,55 @@ class StreamOperationTests(unittest.TestCase):
         self.assertIn("Could not connect to ATV id: test-device", "\n".join(logs.output))
         self.spawn.assert_not_awaited()
 
+    def test_playlist_retries_only_the_current_file_and_advances_on_success(self):
+        self.check_playlist_retries(later_file_succeeds=True)
+
+    def test_playlist_stops_when_current_file_exhausts_attempts(self):
+        self.check_playlist_retries(later_file_succeeds=False)
+
+    def check_playlist_retries(self, *, later_file_succeeds):
+        unavailable = RuntimeError("receiver unavailable")
+        outcomes = [None, unavailable, unavailable]
+        outcomes.extend([None, None] if later_file_succeeds else [unavailable])
+        self.device.stream.stream_file.side_effect = outcomes
+
+        with TemporaryDirectory() as directory:
+            playlist = Path(directory) / "tracks.m3u"
+            playlist.write_text("first.mp3\nsecond.mp3\nthird.mp3\n", encoding="utf-8")
+            with patch.object(stream.asyncio, "sleep", new_callable=AsyncMock) as sleep, \
+                    self.assertLogs(stream._LOGGER, level="ERROR") as logs:
+                self.assertEqual(
+                    self.run_operation("--file", str(playlist)), 0 if later_file_succeeds else 1,
+                )
+            expected_files = ["first.mp3"] + ["second.mp3"] * 3
+            if later_file_succeeds:
+                expected_files.append("third.mp3")
+            self.assertEqual(
+                [attempt.args[0] for attempt in self.device.stream.stream_file.await_args_list],
+                [str(Path(directory) / filename) for filename in expected_files],
+            )
+        self.assertEqual(sleep.await_args_list, [call(1)] * (3 if later_file_succeeds else 1))
+        last_failure = 2 if later_file_succeeds else 3
+        self.assertIn(f"ATV file streaming attempt {last_failure}/3 failed", "\n".join(logs.output))
+        self.device.close.assert_called_once()
+
+    def test_radio_succeeds_on_third_attempt(self):
+        unavailable = RuntimeError("receiver unavailable")
+        self.device.stream.stream_file.side_effect = [unavailable, unavailable, None]
+        with self.assertLogs(stream._LOGGER, level="ERROR") as logs:
+            self.assertEqual(self.run_operation("--stream_url", "http://radio"), 0)
+        self.assertIn("ATV radio streaming attempt 2/3 failed", "\n".join(logs.output))
+        self.assertEqual(self.device.stream.stream_file.await_count, 3)
+        self.spawn.assert_awaited_once()
+        self.ffmpeg.communicate.assert_awaited_once()
+        self.device.close.assert_called_once()
+
     def test_radio_exhausts_stream_retries(self):
         self.device.stream.stream_file.side_effect = RuntimeError("receiver unavailable")
         with self.assertLogs(stream._LOGGER, level="ERROR") as logs:
             self.assertEqual(self.run_operation("--stream_url", "http://radio"), 1)
-        self.assertIn("receiver unavailable", "\n".join(logs.output))
-        self.assertEqual(self.device.stream.stream_file.await_count, 4)
+        self.assertIn("ATV radio streaming attempt 3/3 failed: receiver unavailable", "\n".join(logs.output))
+        self.assertEqual(self.device.stream.stream_file.await_count, 3)
         self.device.close.assert_called_once()
 
     def test_radio_timeouts_are_failures_without_local_retry(self):
@@ -168,10 +213,10 @@ class StreamOperationTests(unittest.TestCase):
 
     def test_standalone_volume_succeeds_on_last_attempt(self):
         unavailable = RuntimeError("volume unavailable")
-        self.device.audio.set_volume.side_effect = [unavailable, unavailable, unavailable, None]
+        self.device.audio.set_volume.side_effect = [unavailable, unavailable, None]
         with self.assertLogs(stream._LOGGER, level="ERROR"):
             self.assertEqual(self.run_operation("--volume", "20"), 0)
-        self.assertEqual(self.device.audio.set_volume.await_args_list, [call(20)] * 4)
+        self.assertEqual(self.device.audio.set_volume.await_args_list, [call(20)] * 3)
         self.device.close.assert_called_once()
 
     def test_standalone_volume_connection_failure_skips_volume(self):
@@ -192,8 +237,8 @@ class StreamOperationTests(unittest.TestCase):
         self.device.audio.set_volume.side_effect = RuntimeError("volume unavailable")
         with self.assertLogs(stream._LOGGER, level="ERROR") as logs:
             self.assertEqual(self.run_operation("--volume", "20"), 1)
-        self.assertIn("failed to set volume, error: volume unavailable", "\n".join(logs.output))
-        self.assertEqual(self.device.audio.set_volume.await_args_list, [call(20)] * 4)
+        self.assertIn("ATV set volume attempt 3/3 failed: volume unavailable", "\n".join(logs.output))
+        self.assertEqual(self.device.audio.set_volume.await_args_list, [call(20)] * 3)
         self.device.close.assert_called_once()
 
     def test_radio_cancellation_cleans_up_and_propagates(self):

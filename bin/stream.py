@@ -28,6 +28,7 @@ from pyatv.scripts import (
 
 
 _LOGGER = logging.getLogger(__name__)
+_MAX_ATTEMPTS = 3
 
 
 def is_valid_url(url) -> bool:
@@ -193,17 +194,15 @@ class AtvWrapper:
         self.atv.push_updater.start()
         return True
 
-    async def set_volume(self, volume: int, retry_count = 0) -> bool:
-        try:
-            await self.atv.audio.set_volume(volume)
-        except Exception as ex:
-            if retry_count < 3:
+    async def set_volume(self, volume: int) -> bool:
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            try:
+                await self.atv.audio.set_volume(volume)
+                return True
+            except Exception as ex:
                 self.logger.error(
-                    f"failed to set volume, retrying: {retry_count}")
-                return await self.set_volume(volume, retry_count + 1)
-            self.logger.error(f"failed to set volume, error: {ex}")
-            return False
-        return True
+                    f"ATV set volume attempt {attempt}/{_MAX_ATTEMPTS} failed: {ex}")
+        return False
 
     async def update_artwork(self, artwork, artwork_type: str) -> bool:
         pass
@@ -273,7 +272,7 @@ class AtvStreamer:
             monitor = asyncio.create_task(
                 self.stream_monitor(int(stream_config.stream_timeout)))
             metadata_updates = asyncio.create_task(self.refresh_metadata(stream_config))
-            playback = asyncio.create_task(self.internal_stream_url(metadata, reader, 0))
+            playback = asyncio.create_task(self.internal_stream_url(metadata, reader))
             tasks = [monitor, metadata_updates, playback]
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in tasks:
@@ -388,20 +387,20 @@ class AtvStreamer:
                 f"METADATA fetch: ({stream_metadata.title}, {stream_metadata.album}, {stream_metadata.artwork_url}, {stream_metadata.ready})")
             await asyncio.sleep(5)
 
-    async def internal_stream_url(self, metadata: MediaMetadata, reader: BufferedReader, retry_count: int):
-        try:
-            await self.atv.stream_buffer(reader, metadata)
-        except TimeoutError:
-            # Timeouts have no local retry. A TEARDOWN timeout is still an
-            # operational error unless the task was explicitly cancelled.
-            raise
-        except Exception as ex:
-            self.logger.error(
-                f"ATV url streaming error: {ex} attempt: {retry_count}")
-            if retry_count < 3:
-                await self.internal_stream_url(metadata, reader, retry_count + 1)
-            else:
-                raise ex
+    async def internal_stream_url(self, metadata: MediaMetadata, reader: BufferedReader) -> None:
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            try:
+                await self.atv.stream_buffer(reader, metadata)
+                return
+            except TimeoutError:
+                # Timeouts have no local retry. A TEARDOWN timeout is still an
+                # operational error unless the task was explicitly cancelled.
+                raise
+            except Exception as ex:
+                self.logger.error(
+                    f"ATV radio streaming attempt {attempt}/{_MAX_ATTEMPTS} failed: {ex}")
+                if attempt == _MAX_ATTEMPTS:
+                    raise
 
     async def stream_file(self, file_path: str, stream_config: StreamConfig) -> int:
         atv_connected = await self.atv.connect()
@@ -416,33 +415,31 @@ class AtvStreamer:
                 return 1
             self.logger.info(f"* Starting to stream {file_path} ",)
             metadata = await self.prepare_metadata(stream_config)
-            await self.internal_stream_file(file_path, metadata, 0)
+            await self.internal_stream_file(file_path, metadata)
             return 0
         finally:
             self.atv.close()
 
-    async def internal_stream_file(self, file_path: str, metadata: MediaMetadata, retry_count: int):
-        try:
-            song_files = []
-            if (file_path.endswith(".m3u") or file_path.endswith(".m3u8")):
-                audio_folder = os.path.dirname(file_path)
-                with open(file_path, 'r', encoding='UTF-8') as playlist_file:
-                    song_files = await self.filter_filenames(audio_folder, [line for line in playlist_file if line!= "" ])
-            else:
-                song_files = [ file_path ]
+    async def internal_stream_file(self, file_path: str, metadata: MediaMetadata) -> None:
+        if file_path.endswith((".m3u", ".m3u8")):
+            audio_folder = os.path.dirname(file_path)
+            with open(file_path, 'r', encoding='UTF-8') as playlist_file:
+                song_files = await self.filter_filenames(audio_folder, list(playlist_file))
+        else:
+            song_files = [file_path]
 
-            for song_path in song_files:
-                self.logger.info(f"Playing {song_path}")
-                await self.atv.stream_file(song_path, metadata)
-                await asyncio.sleep(1)
-
-        except Exception as ex:
-            self.logger.error(
-                f"ATV file streaming error: {ex} attempt: {retry_count}")
-            if retry_count < 3:
-                await self.internal_stream_file(file_path, metadata, retry_count + 1)
-            else:
-                raise
+        for song_path in song_files:
+            for attempt in range(1, _MAX_ATTEMPTS + 1):
+                self.logger.info(f"Playing {song_path} (attempt {attempt}/{_MAX_ATTEMPTS})")
+                try:
+                    await self.atv.stream_file(song_path, metadata)
+                    break
+                except Exception as ex:
+                    self.logger.error(
+                        f"ATV file streaming attempt {attempt}/{_MAX_ATTEMPTS} failed for {song_path}: {ex}")
+                    if attempt == _MAX_ATTEMPTS:
+                        raise
+            await asyncio.sleep(1)
 
     async def filter_filenames(self, audio_folder, filenames = []):
         filtered_filenames = [
