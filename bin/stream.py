@@ -450,7 +450,7 @@ async def fetch_stream_metadata(loop, stream_config: StreamConfig) -> MediaMetad
         return StreamMetadata(title, album, album, artwork_url, success)
 
 
-async def cli_handler(loop) -> None:
+async def cli_handler(loop) -> int:
     """Application starts here."""
 
     parser = argparse.ArgumentParser()
@@ -573,26 +573,25 @@ async def cli_handler(loop) -> None:
         return await atvStreamer.stream_file(args.file_path, stream_config)
     elif stream_config.stream_url is not None:
         await atvStreamer.stream_url(stream_config)
-    elif stream_config.volume > 0: 
+    elif stream_config.volume > 0:
         await atvStreamer.set_volume(stream_config.volume, True)
     else:
         _LOGGER.error("Nothing to do")
         return 2
 
+    return 0
 
-async def appstart(loop) -> None:
+
+async def appstart(loop) -> int:
     """Start the asyncio event loop and runs the application."""
     # Helper method so that the coroutine exits cleanly if an exception
     # happens (which would leave resources dangling)
-    async def _run_application(loop):
+    async def _run_application(loop) -> int:
         try:
             return await cli_handler(loop)
 
         except KeyboardInterrupt:
             pass  # User pressed Ctrl+C, just ignore it
-
-        except SystemExit:
-            pass  # sys.exit() was used - do nothing
 
         return 1
 
@@ -607,7 +606,7 @@ async def appstart(loop) -> None:
 def main() -> int:
     """Application start here."""
     # asyncio.get_event_loop() no longer creates a loop on Python 3.14.
-    async def _start():
+    async def _start() -> int:
         return await appstart(asyncio.get_running_loop())
 
     return asyncio.run(_start())
