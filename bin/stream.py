@@ -19,6 +19,8 @@ from datetime import datetime
 
 from urllib.parse import urlparse
 
+from miniaudio import DecodeError
+from pyatv import exceptions as atv_exceptions
 from pyatv.const import Protocol
 from pyatv.interface import PushListener, DeviceListener, AppleTV
 from pyatv.interface import MediaMetadata
@@ -29,6 +31,15 @@ from pyatv.scripts import (
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_ATTEMPTS = 3
+_FILE_PLAYBACK_ERRORS = (
+    OSError,
+    asyncio.TimeoutError,
+    DecodeError,
+    atv_exceptions.ConnectionFailedError,
+    atv_exceptions.ConnectionLostError,
+    atv_exceptions.OperationTimeoutError,
+    atv_exceptions.ProtocolError,
+)
 
 
 def is_valid_url(url) -> bool:
@@ -434,7 +445,12 @@ class AtvStreamer:
                 try:
                     await self.atv.stream_file(song_path, metadata)
                     break
-                except Exception as ex:
+                except _FILE_PLAYBACK_ERRORS as ex:
+                    # pyatv wraps unexpected send_audio errors in ProtocolError.
+                    if (isinstance(ex, atv_exceptions.ProtocolError)
+                            and ex.__cause__ is not None
+                            and not isinstance(ex.__cause__, _FILE_PLAYBACK_ERRORS)):
+                        raise
                     self.logger.error(
                         f"ATV file streaming attempt {attempt}/{_MAX_ATTEMPTS} failed for {song_path}: {ex}")
             else:

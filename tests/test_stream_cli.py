@@ -137,7 +137,7 @@ class StreamOperationTests(unittest.TestCase):
         self.spawn.assert_not_awaited()
 
     def test_playlist_retries_only_the_current_file_and_advances_on_success(self):
-        unavailable = RuntimeError("receiver unavailable")
+        unavailable = stream.atv_exceptions.ConnectionLostError("receiver unavailable")
         self.check_playlist(
             [None, unavailable, unavailable, None, None],
             ["first.mp3"] + ["second.mp3"] * 3 + ["third.mp3"],
@@ -145,15 +145,16 @@ class StreamOperationTests(unittest.TestCase):
         )
 
     def test_playlist_continues_after_middle_file_exhausts_attempts(self):
-        unavailable = RuntimeError("receiver unavailable")
         self.check_playlist(
-            [None, unavailable, unavailable, unavailable, None],
+            [None, FileNotFoundError("receiver unavailable"),
+             stream.atv_exceptions.ProtocolError("receiver unavailable"),
+             stream.DecodeError("receiver unavailable"), None],
             ["first.mp3"] + ["second.mp3"] * 3 + ["third.mp3"],
             successful_files=2, failed_files=("second.mp3",),
         )
 
     def test_playlist_reports_multiple_failures(self):
-        unavailable = RuntimeError("receiver unavailable")
+        unavailable = stream.atv_exceptions.ConnectionLostError("receiver unavailable")
         self.check_playlist(
             [unavailable] * 6 + [None],
             ["first.mp3"] * 3 + ["second.mp3"] * 3 + ["third.mp3"],
@@ -161,7 +162,7 @@ class StreamOperationTests(unittest.TestCase):
         )
 
     def test_playlist_reports_all_failures(self):
-        unavailable = RuntimeError("receiver unavailable")
+        unavailable = stream.atv_exceptions.ConnectionLostError("receiver unavailable")
         self.check_playlist(
             [unavailable] * 9,
             ["first.mp3"] * 3 + ["second.mp3"] * 3 + ["third.mp3"] * 3,
@@ -169,7 +170,7 @@ class StreamOperationTests(unittest.TestCase):
         )
 
     def test_single_file_exhaustion_returns_one(self):
-        self.device.stream.stream_file.side_effect = RuntimeError("receiver unavailable")
+        self.device.stream.stream_file.side_effect = stream.atv_exceptions.ConnectionLostError("receiver unavailable")
         with self.assertLogs(stream._LOGGER, level="ERROR") as logs:
             self.assertEqual(self.run_operation("--file", "sample.mp3"), 1)
         self.assertEqual(
@@ -182,7 +183,7 @@ class StreamOperationTests(unittest.TestCase):
 
     def test_playlist_cancellation_stops_playback_and_closes_device(self):
         self.device.stream.stream_file.side_effect = [
-            None, RuntimeError("receiver unavailable"), asyncio.CancelledError(),
+            None, stream.atv_exceptions.ConnectionLostError("receiver unavailable"), asyncio.CancelledError(),
         ]
         with TemporaryDirectory() as directory:
             playlist = Path(directory) / "tracks.m3u"
@@ -198,6 +199,35 @@ class StreamOperationTests(unittest.TestCase):
         sleep.assert_awaited_once_with(1)
         self.assertEqual(len(logs.output), 1)
         self.device.close.assert_called_once()
+
+    def test_unexpected_file_error_stops_playlist_and_logs_traceback(self):
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped), TemporaryDirectory() as directory:
+                self.device.reset_mock()
+                playlist = Path(directory) / "tracks.m3u"
+                playlist.write_text("first.mp3\nsecond.mp3\n", encoding="utf-8")
+
+                async def play(*args):
+                    try:
+                        raise TypeError("unexpected playback bug")
+                    except TypeError as ex:
+                        if wrapped:
+                            raise stream.atv_exceptions.ProtocolError("streaming failed") from ex
+                        raise
+
+                self.device.stream.stream_file.side_effect = play
+                with patch.object(stream.asyncio, "sleep", new_callable=AsyncMock) as sleep, \
+                        self.assertLogs(stream._LOGGER, level="ERROR") as logs:
+                    self.assertEqual(self.run_operation("--file", str(playlist)), 1)
+                self.device.stream.stream_file.assert_awaited_once()
+                self.assertEqual(self.device.stream.stream_file.await_args.args[0],
+                                 str(playlist.parent / "first.mp3"))
+                sleep.assert_not_awaited()
+                self.device.close.assert_called_once()
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("Operation failed", logs.output[0])
+                self.assertIn("Traceback (most recent call last)", logs.output[0])
+                self.assertIn("TypeError: unexpected playback bug", logs.output[0])
 
     def check_playlist(self, outcomes, expected_files, *, successful_files, failed_files=()):
         self.device.stream.stream_file.side_effect = outcomes
