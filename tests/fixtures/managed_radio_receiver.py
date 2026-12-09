@@ -13,7 +13,7 @@ def module(name, **attributes):
 
 
 async def scan(*args, **kwargs):
-    return [SimpleNamespace(name="Living Room", address="127.0.0.1")]
+    return [SimpleNamespace(name="Living Room", address="127.0.0.1", get_service=lambda _: Protocol.RAOP)]
 
 
 async def stream_file(source, *args):
@@ -41,7 +41,8 @@ errors = module("pyatv.exceptions", **{
     )
 })
 module("pyatv", exceptions=errors, scan=scan, connect=connect)
-module("pyatv.const", Protocol=SimpleNamespace(RAOP=1))
+Protocol = SimpleNamespace(RAOP=1)
+module("pyatv.const", Protocol=Protocol)
 module("pyatv.interface", AppleTV=object, DeviceListener=object, PushListener=object,
        MediaMetadata=SimpleNamespace)
 module("pyatv.scripts", log_current_version=lambda: None)

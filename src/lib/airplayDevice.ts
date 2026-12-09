@@ -75,7 +75,11 @@ export class AirPlayDevice {
     }
 
     public async getPlaybackTitle(): Promise<string> {
-        const result = await execFileAsync('atvremote', ['--id', this.homepodId, 'title'], {
+        // Match the MAC and 12-hex formats recognized by the Python players.
+        const isIdentifier = /^[0-9a-f]{12}$/i.test(this.homepodId)
+            || /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}(?=\n?$)/i.test(this.homepodId);
+        const selector = isIdentifier ? '--id' : '--name';
+        const result = await execFileAsync('atvremote', [selector, this.homepodId, 'title'], {
             timeout: AirPlayDevice.PLAYBACK_TITLE_TIMEOUT_MS,
             killSignal: 'SIGKILL',
         });
