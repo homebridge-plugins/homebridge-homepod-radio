@@ -238,6 +238,12 @@ class AtvStreamer:
             if connect_atv:
                 self.atv.close()
 
+    async def prepare_playback_volume(self, volume: int) -> bool:
+        if volume <= 0 or await self.set_volume(volume):
+            return True
+        self.logger.error("Playback aborted: could not set requested volume to %s", volume)
+        return False
+
     async def stream_url(self, stream_config: StreamConfig) -> int:
         ffmpeg_proc = None
         tasks = []
@@ -246,6 +252,9 @@ class AtvStreamer:
             if not await self.atv.connect():
                 self.logger.error(
                     f"* Could not connect to ATV id: {self.atv.atv_identifier}")
+                return 1
+
+            if not await self.prepare_playback_volume(stream_config.volume):
                 return 1
 
             ffmpeg_proc = await asp.create_subprocess_exec(
@@ -258,8 +267,6 @@ class AtvStreamer:
             )
             self.logger.info(
                 f"* Starting to stream url: {stream_config.stream_url}")
-            if stream_config.volume > 0:
-                await self.set_volume(stream_config.volume)
 
             metadata = await self.prepare_metadata(stream_config)
             reader = StreamReaderListener(ffmpeg_proc.stdout, self.stream_heartbeat)
@@ -405,9 +412,9 @@ class AtvStreamer:
             return 1
 
         try:
+            if not await self.prepare_playback_volume(stream_config.volume):
+                return 1
             self.logger.info(f"* Starting to stream {file_path} ",)
-            if stream_config.volume > 0:
-                await self.set_volume(stream_config.volume)
             metadata = await self.prepare_metadata(stream_config)
             await self.internal_stream_file(file_path, metadata, 0)
             return 0

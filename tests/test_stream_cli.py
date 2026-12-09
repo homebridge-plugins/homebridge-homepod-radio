@@ -92,13 +92,40 @@ class StreamOperationTests(unittest.TestCase):
         with patch.object(sys, "argv", ["stream.py", "--id", "test-device", *arguments]):
             return stream.main()
 
-    def test_radio_success_keeps_playback_volume_best_effort(self):
-        self.device.audio.set_volume.side_effect = RuntimeError("volume unavailable")
-        with self.assertLogs(stream._LOGGER, level="ERROR"):
-            self.assertEqual(self.run_operation("--stream_url", "http://radio", "--volume", "20"), 0)
-        self.assertEqual(self.device.audio.set_volume.await_count, 4)
+    def test_playback_succeeds_after_requested_volume_retry(self):
+        for arguments in (("--stream_url", "http://radio"), ("--file", "sample.mp3")):
+            with self.subTest(arguments=arguments):
+                self.device.reset_mock()
+                self.device.audio.set_volume.side_effect = [RuntimeError("volume unavailable"), None]
+
+                async def play(*args):
+                    self.assertEqual(self.device.audio.set_volume.await_args_list, [call(20)] * 2)
+
+                self.device.stream.stream_file.side_effect = play
+                with self.assertLogs(stream._LOGGER, level="ERROR"):
+                    self.assertEqual(self.run_operation(*arguments, "--volume", "20"), 0)
+                self.device.stream.stream_file.assert_awaited_once()
+                self.device.close.assert_called_once()
+
+    def test_playback_aborts_when_requested_volume_retries_are_exhausted(self):
+        for arguments in (("--stream_url", "http://radio"), ("--file", "sample.mp3")):
+            with self.subTest(arguments=arguments):
+                self.device.reset_mock()
+                self.device.audio.set_volume.side_effect = RuntimeError("volume unavailable")
+                with self.assertLogs(stream._LOGGER, level="ERROR") as logs:
+                    self.assertEqual(self.run_operation(*arguments, "--volume", "20"), 1)
+                messages = "\n".join(logs.output)
+                self.assertIn("failed to set volume, error: volume unavailable", messages)
+                self.assertIn("Playback aborted: could not set requested volume to 20", messages)
+                self.assertEqual(self.device.audio.set_volume.await_args_list, [call(20)] * 4)
+                self.device.stream.stream_file.assert_not_awaited()
+                self.spawn.assert_not_awaited()
+                self.device.close.assert_called_once()
+
+    def test_zero_volume_leaves_device_volume_unchanged(self):
+        self.assertEqual(self.run_operation("--stream_url", "http://radio", "--volume", "0"), 0)
+        self.device.audio.set_volume.assert_not_awaited()
         self.device.stream.stream_file.assert_awaited_once()
-        self.device.close.assert_called_once()
 
     def test_radio_connection_failure(self):
         self.scan.return_value = []
