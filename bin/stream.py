@@ -193,17 +193,17 @@ class AtvWrapper:
         self.atv.push_updater.start()
         return True
 
-    async def set_volume(self, volume: int, retry_count = 0) -> None:
+    async def set_volume(self, volume: int, retry_count = 0) -> bool:
         try:
             await self.atv.audio.set_volume(volume)
         except Exception as ex:
             if retry_count < 3:
                 self.logger.error(
                     f"failed to set volume, retrying: {retry_count}")
-                await self.set_volume(volume, retry_count + 1)
-            else:
-                self.logger.error(
-                    f"failed to set volume, error: {ex}")
+                return await self.set_volume(volume, retry_count + 1)
+            self.logger.error(f"failed to set volume, error: {ex}")
+            return False
+        return True
 
     async def update_artwork(self, artwork, artwork_type: str) -> bool:
         pass
@@ -227,51 +227,89 @@ class AtvStreamer:
     def stream_heartbeat(self) -> None:
         self.last_seen_stream = datetime.now()
 
-    async def set_volume(self, volume: int, connect_atv: bool = False) -> None:
-        if connect_atv:
-            await self.atv.connect()
+    async def set_volume(self, volume: int, connect_atv: bool = False) -> bool:
         try:
-            await self.atv.set_volume(volume)
+            if connect_atv and not await self.atv.connect():
+                self.logger.error(
+                    f"* Could not connect to ATV id: {self.atv.atv_identifier}")
+                return False
+            return await self.atv.set_volume(volume)
         finally:
             if connect_atv:
                 self.atv.close()
 
-    async def stream_url(self, stream_config: StreamConfig) -> None:
-        atv_connected = await self.atv.connect()
-
-        if not atv_connected:
-            self.logger.error(
-                f"* Could not connect to ATV id: {self.atv.atv_identifier}")
-            return
-
-        ffmpeg_proc = await asp.create_subprocess_exec(
-            'ffmpeg',
-            '-rtbufsize', '25M',
-            '-i', stream_config.stream_url,
-            '-f', 'mp3',
-            '-',
-            stdin=None, stdout=asp.PIPE, stderr=None,
-        )
-
+    async def stream_url(self, stream_config: StreamConfig) -> int:
+        ffmpeg_proc = None
+        tasks = []
+        done = set()
         try:
+            if not await self.atv.connect():
+                self.logger.error(
+                    f"* Could not connect to ATV id: {self.atv.atv_identifier}")
+                return 1
+
+            ffmpeg_proc = await asp.create_subprocess_exec(
+                'ffmpeg',
+                '-rtbufsize', '25M',
+                '-i', stream_config.stream_url,
+                '-f', 'mp3',
+                '-',
+                stdin=None, stdout=asp.PIPE, stderr=None,
+            )
             self.logger.info(
                 f"* Starting to stream url: {stream_config.stream_url}")
             if stream_config.volume > 0:
                 await self.set_volume(stream_config.volume)
 
             metadata = await self.prepare_metadata(stream_config)
-            await asyncio.gather(
-                self.stream_monitor(int(stream_config.stream_timeout)),
-                self.refresh_metadata(stream_config),
-                self.internal_stream_url(metadata, StreamReaderListener(ffmpeg_proc.stdout, self.stream_heartbeat), 0))
+            reader = StreamReaderListener(ffmpeg_proc.stdout, self.stream_heartbeat)
+            monitor = asyncio.create_task(
+                self.stream_monitor(int(stream_config.stream_timeout)))
+            metadata_updates = asyncio.create_task(self.refresh_metadata(stream_config))
+            playback = asyncio.create_task(self.internal_stream_url(metadata, reader, 0))
+            tasks = [monitor, metadata_updates, playback]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in tasks:
+                if task in done and not task.cancelled():
+                    task.result()
+            for task in done:
+                if task.cancelled():
+                    task.result()
+            if playback not in done:
+                raise RuntimeError("radio monitor or metadata polling stopped during playback")
+
+            # The monitor and metadata poller run for the lifetime of playback.
+            # A completed playback can reach EOF even when ffmpeg failed.
+            if ffmpeg_proc.stdout.at_eof() or ffmpeg_proc.returncode is not None:
+                returncode = await ffmpeg_proc.wait()
+                if returncode != 0:
+                    self.logger.error(f"ffmpeg exited with status {returncode}")
+                    return 1
             await asyncio.sleep(1)
-        except Exception as ex:
-            self.logger.error(
-                f"streaming error: {ex}")
-            traceback.print_exc()
+            return 0
+        except Exception:
+            self.logger.exception("streaming error")
+            return 1
         finally:
             self.streaming_finished = True
-            self.atv.close()
+            for task in tasks:
+                task.cancel()
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+                for task in tasks:
+                    if task not in done and not task.cancelled():
+                        task.result()
+            finally:
+                try:
+                    if ffmpeg_proc is not None:
+                        if ffmpeg_proc.returncode is None:
+                            try:
+                                ffmpeg_proc.kill()
+                            except ProcessLookupError:
+                                pass
+                        await ffmpeg_proc.communicate()
+                finally:
+                    self.atv.close()
 
     async def prepare_metadata(self, stream_config: StreamConfig) -> MediaMetadata:
         artwork = await self.get_artwork(stream_config.artwork_url)
@@ -346,10 +384,10 @@ class AtvStreamer:
     async def internal_stream_url(self, metadata: MediaMetadata, reader: BufferedReader, retry_count: int):
         try:
             await self.atv.stream_buffer(reader, metadata)
-        except TimeoutError as ex:
-            if len(ex.args) > 0 and ("TEARDOWN" in ex.args[0]):
-                self.logger.error(f"ATV streaming canceled, reason: {ex}")
-                raise ex
+        except TimeoutError:
+            # Timeouts have no local retry. A TEARDOWN timeout is still an
+            # operational error unless the task was explicitly cancelled.
+            raise
         except Exception as ex:
             self.logger.error(
                 f"ATV url streaming error: {ex} attempt: {retry_count}")
@@ -572,35 +610,21 @@ async def cli_handler(loop) -> int:
     if args.file_path is not None:
         return await atvStreamer.stream_file(args.file_path, stream_config)
     elif stream_config.stream_url is not None:
-        await atvStreamer.stream_url(stream_config)
+        return await atvStreamer.stream_url(stream_config)
     elif stream_config.volume > 0:
-        await atvStreamer.set_volume(stream_config.volume, True)
-    else:
-        _LOGGER.error("Nothing to do")
-        return 2
+        return 0 if await atvStreamer.set_volume(stream_config.volume, True) else 1
 
-    return 0
+    _LOGGER.error("Nothing to do")
+    return 2
 
 
 async def appstart(loop) -> int:
     """Start the asyncio event loop and runs the application."""
-    # Helper method so that the coroutine exits cleanly if an exception
-    # happens (which would leave resources dangling)
-    async def _run_application(loop) -> int:
-        try:
-            return await cli_handler(loop)
-
-        except KeyboardInterrupt:
-            pass  # User pressed Ctrl+C, just ignore it
-
-        return 1
-
     try:
-        return await _run_application(loop)
-    except KeyboardInterrupt:
-        pass
-
-    return 1
+        return await cli_handler(loop)
+    except Exception:
+        _LOGGER.exception("Operation failed")
+        return 1
 
 
 def main() -> int:
@@ -609,7 +633,11 @@ def main() -> int:
     async def _start() -> int:
         return await appstart(asyncio.get_running_loop())
 
-    return asyncio.run(_start())
+    try:
+        return asyncio.run(_start())
+    except KeyboardInterrupt:
+        _LOGGER.info("Stopped by user")
+        return 0
 
 
 if __name__ == "__main__":
