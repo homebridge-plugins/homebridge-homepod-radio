@@ -5,10 +5,12 @@ import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
 from pyatv.exceptions import ConnectionLostError, ProtocolError
+from pyatv.support.rtsp import RtspSession
 
 
 WORKER_PATH = Path(__file__).resolve().parents[1] / "bin" / "warm-worker.py"
@@ -34,6 +36,46 @@ class WarmWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Playback aborted", logs.output[-1])
         self.assertEqual(self.device.audio.set_volume.await_args_list, [call(25.0)] * 3)
         self.device.stream.stream_file.assert_not_awaited()
+        self.device.close.assert_called_once()
+
+    async def test_failed_rtsp_teardown_reports_unsafe_even_when_close_succeeds(self):
+        rtsp = RtspSession(Mock())
+        rtsp.exchange = AsyncMock(return_value=SimpleNamespace(code=500))
+
+        async def play(*args):
+            await rtsp.teardown("session")
+
+        self.device.stream.stream_file.side_effect = play
+        with patch.object(worker, "_out") as reply:
+            with self.assertRaisesRegex(worker.ReceiverCleanupError, "RTSP TEARDOWN"):
+                await worker.handle_play(self.conn, {"id": "1", "file": "sample.mp3"})
+        reply.assert_called_once_with({
+            "id": "1", "ok": False, "unsafe": True,
+            "error": "Receiver did not confirm RTSP TEARDOWN",
+        })
+        self.device.stream.stream_file.assert_awaited_once()
+        self.device.close.assert_called_once()
+
+    async def test_cancel_during_rtsp_teardown_waits_for_failed_acknowledgment(self):
+        async def exchange(*args, **kwargs):
+            started.set()
+            await answer.wait()
+            return SimpleNamespace(code=500)
+
+        started, answer = asyncio.Event(), asyncio.Event()
+        rtsp = RtspSession(Mock())
+        rtsp.exchange = exchange
+
+        async def play(*args):
+            await rtsp.teardown("session")
+
+        self.device.stream.stream_file.side_effect = play
+        playback = asyncio.create_task(self.conn.play("sample.mp3", 0, "title"))
+        await asyncio.wait_for(started.wait(), 1)
+        playback.cancel()
+        answer.set()
+        with self.assertRaisesRegex(worker.ReceiverCleanupError, "RTSP TEARDOWN"):
+            await asyncio.wait_for(playback, 1)
         self.device.close.assert_called_once()
 
     async def test_third_volume_attempt_precedes_first_file(self):
@@ -160,7 +202,11 @@ class WarmWorkerTests(unittest.IsolatedAsyncioTestCase):
             reader.feed_eof()
             with self.assertRaises(worker.ReceiverCleanupError):
                 await asyncio.wait_for(serve, 1)
-        reply.assert_called_once_with({"event": "ready"})
+        self.assertEqual(reply.call_args_list, [
+            call({"event": "ready"}),
+            call({"id": "1", "ok": False, "unsafe": True,
+                  "error": "Could not close receiver connection"}),
+        ])
 
     async def test_managed_processes_exit_after_stream_and_receiver_cleanup(self):
         # Exercise the real stdin pipe, Python runner, and exit status with a

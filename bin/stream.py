@@ -2,7 +2,6 @@
 
 import argparse
 import io
-import urllib.request
 import traceback
 import sys
 import logging
@@ -28,7 +27,11 @@ from pyatv.scripts import (
 )
 
 from playback_errors import FILE_PLAYBACK_ERRORS, MAX_ATTEMPTS as _MAX_ATTEMPTS, is_recoverable
-from playback_lifecycle import ReceiverCleanupError, close_receiver, playback_input
+from playback_lifecycle import (
+    ReceiverCleanupError, close_receiver, finish_cleanup, playback_input,
+    stream_with_receiver_cleanup,
+)
+from radio_fetch import fetch_radio_url
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -212,10 +215,10 @@ class AtvWrapper:
         pass
 
     async def stream_buffer(self, stream: io.BufferedReader, metadata: MediaMetadata) -> None:
-        await self.atv.stream.stream_file(stream, metadata)
+        await stream_with_receiver_cleanup(self.atv.stream.stream_file, stream, metadata)
 
     async def stream_file(self, file: str, metadata: MediaMetadata) -> None:
-        await self.atv.stream.stream_file(file, metadata)
+        await stream_with_receiver_cleanup(self.atv.stream.stream_file, file, metadata)
 
 
 class AtvStreamer:
@@ -305,6 +308,8 @@ class AtvStreamer:
                     return 1
             await asyncio.sleep(1)
             return 0
+        except ReceiverCleanupError:
+            raise
         except Exception:
             if self.stopping:
                 raise
@@ -312,24 +317,32 @@ class AtvStreamer:
             return 1
         finally:
             self.streaming_finished = True
-            for task in tasks:
+            await finish_cleanup(asyncio.create_task(self.close_radio(tasks, done, ffmpeg_proc)))
+
+    async def close_radio(self, tasks, done, ffmpeg_proc) -> None:
+        for task in tasks:
+            if not task.done():
                 task.cancel()
-            try:
-                await asyncio.gather(*tasks, return_exceptions=True)
-                for task in tasks:
-                    if task not in done and not task.cancelled():
-                        task.result()
-            finally:
+        try:
+            # Close the producer before waiting for pyatv to finish with its input.
+            if ffmpeg_proc is not None and ffmpeg_proc.returncode is None:
                 try:
-                    if ffmpeg_proc is not None:
-                        if ffmpeg_proc.returncode is None:
-                            try:
-                                ffmpeg_proc.kill()
-                            except ProcessLookupError:
-                                pass
-                        await ffmpeg_proc.communicate()
-                finally:
-                    await self.atv.close()
+                    ffmpeg_proc.kill()
+                except ProcessLookupError:
+                    pass
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, ReceiverCleanupError):
+                    raise result
+            for task in tasks:
+                if task not in done and not task.cancelled():
+                    task.result()
+        finally:
+            try:
+                if ffmpeg_proc is not None:
+                    await ffmpeg_proc.communicate()
+            finally:
+                await self.atv.close()
 
     async def prepare_metadata(self, stream_config: StreamConfig) -> MediaMetadata:
         artwork = await self.get_artwork(stream_config.artwork_url)
@@ -361,14 +374,11 @@ class AtvStreamer:
             self.logger.info(f"METADATA get artwork skipped: empty artwork")
             return None
 
-        artwork = None
         try:
-            artwork_response = await self.loop.run_in_executor(None, urllib.request.urlopen, artwork_url)
-            artwork = artwork_response.read()
-            return artwork
+            return await fetch_radio_url(artwork_url)
         except Exception as ex:
             self.logger.error(f"METADATA GET ARTWORK error: {ex}")
-            return artwork
+            return None
 
     async def update_artwork(self, artwork_url: str) -> bool:
         artwork = await self.get_artwork(artwork_url)
@@ -396,7 +406,7 @@ class AtvStreamer:
 
         metadata_updated = False
         while True:
-            stream_metadata = await fetch_stream_metadata(self.loop, stream_config)
+            stream_metadata = await fetch_stream_metadata(stream_config)
             self.logger.info(
                 f"METADATA fetch: ({stream_metadata.title}, {stream_metadata.album}, {stream_metadata.artwork_url}, {stream_metadata.ready})")
             await asyncio.sleep(5)
@@ -406,9 +416,7 @@ class AtvStreamer:
             try:
                 await self.atv.stream_buffer(reader, metadata)
                 return
-            except TimeoutError:
-                # Timeouts have no local retry. A TEARDOWN timeout is still an
-                # operational error unless the task was explicitly cancelled.
+            except (TimeoutError, ReceiverCleanupError):
                 raise
             except Exception as ex:
                 if self.stopping:
@@ -477,7 +485,7 @@ class AtvStreamer:
         return filtered_filenames
 
 
-async def fetch_stream_metadata(loop, stream_config: StreamConfig) -> MediaMetadata:
+async def fetch_stream_metadata(stream_config: StreamConfig) -> StreamMetadata:
     title = stream_config.title
     album = stream_config.album
     artwork_url = stream_config.artwork_url
@@ -487,13 +495,7 @@ async def fetch_stream_metadata(loop, stream_config: StreamConfig) -> MediaMetad
         return StreamMetadata(title, album, album, artwork_url, success)
 
     try:
-        response = await loop.run_in_executor(None, urllib.request.urlopen, stream_config.metadata_url)
-        if response.getcode() >= 400:
-            _LOGGER.warning(
-                f"METADATA: error getting metadata, code: {response.getcode()}")
-            return StreamMetadata(title, album, album, artwork_url, success)
-        string = response.read().decode('utf-8')
-        data = json.loads(string)
+        data = json.loads(await fetch_radio_url(stream_config.metadata_url))
         _LOGGER.debug(f"METADATA: {data[0]}")
 
         current_song = data[0]

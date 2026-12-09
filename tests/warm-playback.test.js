@@ -79,6 +79,20 @@ test('warm volume and partial playlist failures never spawn cold playback', asyn
     assert.equal(state.spawn.mock.callCount(), 1);
 });
 
+test('an unsafe warm reply blocks replacement even after a clean process exit', async (t) => {
+    const state = setup(t);
+    const controller = new PlaybackController();
+    const next = register(controller, state.device);
+    const { request, result } = await play(state);
+    state.reply({ id: request.id, ok: false, unsafe: true, error: 'TEARDOWN failed' });
+    assert.equal(await result, false);
+    state.worker.emit('close', 0, null);
+    const launch = t.mock.fn();
+    await assert.rejects(controller.replace(next, 'Living Room', 25, launch), /Unconfirmed stop/);
+    assert.equal(launch.mock.callCount(), 0);
+    assert.equal(state.spawn.mock.callCount(), 1);
+});
+
 test('timeout keeps ownership until the old worker has closed and ignores late replies', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const state = setup(t);

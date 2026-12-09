@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
 from pyatv import exceptions as atv_exceptions
+from pyatv.support.rtsp import RtspSession
 
 from miniaudio import DecodeError
 
@@ -98,6 +99,25 @@ class StreamOperationTests(unittest.TestCase):
     def run_operation(self, *arguments):
         with patch.object(sys, "argv", ["stream.py", "--id", "test-device", *arguments]):
             return stream.main()
+
+    def test_failed_rtsp_teardown_is_unsafe_even_when_close_succeeds(self):
+        for arguments in (("--file", "sample.mp3"), ("--stream_url", "http://radio")):
+            with self.subTest(arguments=arguments):
+                self.device.reset_mock()
+                exchange = AsyncMock(side_effect=asyncio.TimeoutError("TEARDOWN timed out"))
+                rtsp = RtspSession(Mock())
+                rtsp.exchange = exchange
+
+                async def play(*args):
+                    await rtsp.teardown("session")
+
+                self.device.stream.stream_file.side_effect = play
+                with self.assertLogs(stream._LOGGER, level="ERROR") as logs:
+                    self.assertEqual(self.run_operation(*arguments), 3)
+                self.assertIn("Receiver did not confirm RTSP TEARDOWN", "\n".join(logs.output))
+                exchange.assert_awaited_once_with("TEARDOWN", headers={"Session": "session"})
+                self.device.stream.stream_file.assert_awaited_once()
+                self.device.close.assert_called_once()
 
     def test_playback_succeeds_after_requested_volume_succeeds_on_third_attempt(self):
         for arguments in (("--stream_url", "http://radio"), ("--file", "sample.mp3")):

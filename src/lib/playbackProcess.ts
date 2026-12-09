@@ -17,10 +17,10 @@ async function waitForClose(closed: Promise<boolean>, milliseconds: number): Pro
 
 /** EOF asks Python to cancel playback, run receiver cleanup, and exit. */
 export async function stopPlaybackProcess(
-    process: ChildProcess, closed: Promise<boolean>, logger: Logger, context: string,
+    playback: ChildProcess, closed: Promise<boolean>, logger: Logger, context: string, processGroup = false,
 ): Promise<boolean> {
     try {
-        process.stdin?.end();
+        playback.stdin?.end();
     } catch (err) {
         logger.error(`Could not close playback input for ${context}: ${err}`);
     }
@@ -31,7 +31,12 @@ export async function stopPlaybackProcess(
 
     logger.error(`Playback cleanup timed out for ${context}; terminating Python`);
     try {
-        process.kill('SIGKILL');
+        if (processGroup && playback.pid !== undefined) {
+            // Python and its FFmpeg / fetch subprocesses share this group.
+            process.kill(-playback.pid, 'SIGKILL');
+        } else {
+            playback.kill('SIGKILL');
+        }
     } catch (err) {
         logger.error(`Could not terminate playback for ${context}: ${err}`);
     }

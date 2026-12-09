@@ -248,6 +248,7 @@ export class AirPlayDevice {
         try {
             playback = child.spawn('python3', args, {
                 cwd: this.pluginPath,
+                detached: true,
                 env: { ...process.env, HOMEPOD_RADIO_MANAGED_PLAYBACK: '1' },
             });
         } catch (err) {
@@ -349,7 +350,7 @@ export class AirPlayDevice {
         this.stopping = Promise.resolve().then(async () => {
             const clean = warm
                 ? await this.warmPlayer!.cancel(warm.signal)
-                : await stopPlaybackProcess(playback!, closed!, this.logger, this.homepodId);
+                : await stopPlaybackProcess(playback!, closed!, this.logger, this.homepodId, true);
             if (clean) {
                 this.warmPlayback = undefined;
                 this.logger.info(`[${this.streamerName}] Streaming finished - stop requested`);

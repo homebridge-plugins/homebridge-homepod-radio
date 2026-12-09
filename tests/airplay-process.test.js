@@ -92,20 +92,31 @@ test('cold stop waits for exit and closed pipes before allowing replacement', as
 
 test('a forced cold termination blocks future playback when cleanup was not confirmed', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const { device, children, errors } = setup(t);
+    const { device, children, errors, spawn } = setup(t);
     await device.playFile('/media/story.mp3', 0);
     const playback = children[0];
-    playback.kill = t.mock.fn(() => true);
+    playback.pid = 12345;
+    const kill = t.mock.method(process, 'kill', () => true);
+    assert.equal(spawn.mock.calls[0].arguments[2].detached, true);
     const stop = device.stop();
     await Promise.resolve();
     t.mock.timers.tick(5_000);
     await new Promise(setImmediate);
-    assert.deepEqual(playback.kill.mock.calls[0].arguments, ['SIGKILL']);
+    assert.deepEqual(kill.mock.calls[0].arguments, [-playback.pid, 'SIGKILL']);
     await close(playback, null, 'SIGKILL');
     assert.equal(await stop, false);
     assert.equal(await device.playStream('https://example.com/new', 'New', 20), false);
     assert.equal(children.length, 1);
     assert.match(errors.join('\n'), /Could not confirm playback stopped/);
+});
+
+test('cold receiver cleanup failure exit blocks playback after Python has closed', async (t) => {
+    const { device, children } = setup(t);
+    await device.playFile('/media/story.mp3', 0);
+    await close(children[0], 3);
+    assert.equal(await device.stop(), false);
+    assert.equal(await device.playStream('https://example.com/new', 'New', 20), false);
+    assert.equal(children.length, 1);
 });
 
 test('stale child events leave the new radio heartbeat running', async (t) => {

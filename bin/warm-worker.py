@@ -18,6 +18,8 @@ Protocol (newline-delimited JSON; one object per line):
             {"id": "<id>", "ok": false, "error": "..."}
             {"id": "<id>", "ok": false, "unavailable": true, "error": "..."}
                 (connection failed before volume or playback was attempted)
+            {"id": "<id>", "ok": false, "unsafe": true, "error": "..."}
+                (receiver cleanup could not be confirmed; worker exits)
 
 All human-readable logging goes to **stderr** so that stdout stays a clean
 protocol channel. ``volume`` of 0 (or missing) means "do not change volume",
@@ -36,7 +38,9 @@ try:
     from pyatv.const import Protocol
     from pyatv.interface import MediaMetadata
     from playback_errors import FILE_PLAYBACK_ERRORS, MAX_ATTEMPTS, is_recoverable
-    from playback_lifecycle import ReceiverCleanupError, close_receiver, playback_input
+    from playback_lifecycle import (
+        ReceiverCleanupError, close_receiver, playback_input, stream_with_receiver_cleanup,
+    )
     _PYATV_IMPORT_ERROR = None
 except ImportError as ex:
     pyatv = None
@@ -150,7 +154,7 @@ class WarmConnection:
                 for attempt in range(1, MAX_ATTEMPTS + 1):
                     _LOGGER.info("streaming %s (attempt %d/%d)", song, attempt, MAX_ATTEMPTS)
                     try:
-                        await atv.stream.stream_file(song, metadata)
+                        await stream_with_receiver_cleanup(atv.stream.stream_file, song, metadata)
                         if self.stopping:
                             raise asyncio.CancelledError()
                         break
@@ -263,8 +267,11 @@ async def handle_play(conn: WarmConnection, msg: dict) -> None:
         ok = await conn.play(file_path, volume, title)
     except DeviceUnavailable as ex:
         _out({"id": req_id, "ok": False, "unavailable": True, "error": str(ex)})
+    except ReceiverCleanupError as ex:
+        _out({"id": req_id, "ok": False, "unsafe": True, "error": str(ex)})
+        raise
     except Exception as ex:
-        if conn.stopping or isinstance(ex, ReceiverCleanupError):
+        if conn.stopping:
             # An unsuccessful teardown must prevent a clean worker exit.
             raise
         if not is_recoverable(ex):

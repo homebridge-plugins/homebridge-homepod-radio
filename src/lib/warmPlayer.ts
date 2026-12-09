@@ -197,7 +197,12 @@ export class WarmPlayer {
             if (!msg.ok && msg.error) {
                 this.logger.warn(`Warm play failed: ${msg.error}`);
             }
-            this.settlePending(msg.ok ? 'played' : msg.unavailable === true ? 'unavailable' : 'failed');
+            if (msg.unsafe === true) {
+                this.markUnsafe();
+                this.settlePending('unsafe');
+            } else {
+                this.settlePending(msg.ok ? 'played' : msg.unavailable === true ? 'unavailable' : 'failed');
+            }
         }
     }
 
