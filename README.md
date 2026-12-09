@@ -319,25 +319,6 @@ Identifiers:
  - F422F0103371
 ```
 
-### Pair an Apple HomeView
-
-If an Apple HomeView (`HomeAccessory17,1`) reports `not authenticated`, pair it
-once for RAOP playback. Complete [HomePod access setup](#homepod-access-setup)
-first. Use pyatv 0.18.0 with `srptools==1.0.1` for the pairing command.
-
-Run this from the installed plugin directory using the same OS account and
-Python environment as Homebridge:
-
-```sh
-python3 dist/pair-homeview.py --name "Bedroom"
-```
-
-If several receivers share the name, use `--id` with the RAOP identifier shown
-by `atvremote scan`. Enter the PIN displayed on the HomeView. The command saves
-the RAOP credentials to pyatv's `~/.pyatv.conf`. Restart Homebridge so its warm
-worker reconnects with the saved credentials. The plugin uses the same store
-for spawned playback.
-
 ### Stream URL format
 
 The easieast path would be to get the streaming url from your favorite radio playlist (usually .m3u file).
@@ -362,8 +343,7 @@ Services:
 ```
 
 > [!IMPORTANT]
-> Unpaired HomePod streaming requires `Pairing: NotNeeded`. For Apple HomeView,
-> follow the [HomeView pairing steps](#pair-an-apple-homeview).
+> Streaming will not work if you get `Pairing: Disabled` or `Pairing: Unsupported`
 
 ### 2. HomePod playback errors
 
