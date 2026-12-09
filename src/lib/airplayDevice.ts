@@ -1,14 +1,39 @@
 import { Logger } from 'homebridge';
 
-import { delay } from './promises.js';
 import { WarmPlayer } from './warmPlayer.js';
 
 import * as child from 'child_process';
 import * as path from 'path';
+import { createInterface } from 'readline';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 
 const execAsync = promisify(child.exec);
+const execFileAsync = promisify(child.execFile);
+
+const pythonLogLevel = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ([A-Z]+) \[/;
+
+class PythonDiagnostics {
+    private readonly lines: string[] = [];
+    private readonly includeContinuation = { stdout: false, stderr: true };
+
+    public add(line: string, pipe: 'stdout' | 'stderr'): void {
+        const level = pythonLogLevel.exec(line)?.[1];
+        if (level) {
+            this.includeContinuation[pipe] = ['WARNING', 'ERROR', 'CRITICAL'].includes(level);
+        }
+        if (line.trim() && this.includeContinuation[pipe]) {
+            this.lines.push(line.slice(0, 1000));
+            if (this.lines.length > 30) {
+                this.lines.shift();
+            }
+        }
+    }
+
+    public suffix(): string {
+        return this.lines.length ? `\n${this.lines.join('\n')}` : '';
+    }
+}
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -17,7 +42,6 @@ const __filename = fileURLToPath(import.meta.url);
  */
 
 export class AirPlayDevice {
-    private readonly STREAMING_RESTART_TIMEOUT = 500;
     private readonly HEARTBEAT_TIMEOUT = 5000;
     private readonly LAST_SEEN_THRESHOLD_MS = 10000;
 
@@ -28,7 +52,7 @@ export class AirPlayDevice {
     private warmPlaying = false;
     private lastSeen!: number;
     private heartbeat: ReturnType<typeof setInterval> | undefined;
-    private streamingRetries = 0;
+    private readonly stopRequested = new WeakSet<child.ChildProcess>();
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     private readonly debug: (message: string, ...parameters: any[]) => void;
@@ -47,12 +71,6 @@ export class AirPlayDevice {
         this.pluginPath = path.resolve(path.dirname(__filename), '..', '..');
     }
 
-    private async killProcess(procId: number): Promise<void> {
-        const cmd = `kill -9 ${procId}`;
-        const result = await execAsync(cmd);
-        this.debug(`[${this.streamerName}] Executing "${result}" result: ${JSON.stringify(result)}`);
-    }
-
     public async getPlaybackTitle(): Promise<string> {
         const currentTitleCmd = `atvremote --id ${this.homepodId} title`;
         const result = await execAsync(currentTitleCmd);
@@ -61,11 +79,37 @@ export class AirPlayDevice {
 
     public async setVolume(volume: number): Promise<void> {
         const scriptPath = path.resolve(path.dirname(__filename), '..', 'stream.py');
-        const setVolumeCmd = `python3 ${scriptPath} --id ${this.homepodId} --volume ${volume}`;
-        await execAsync(setVolumeCmd);
+        try {
+            await execFileAsync('python3', [scriptPath, '--id', this.homepodId, '--volume', String(volume)]);
+        } catch (err) {
+            const failure = err as NodeJS.ErrnoException & {
+                stdout?: string;
+                stderr?: string;
+                signal?: NodeJS.Signals;
+            };
+            const diagnostics = new PythonDiagnostics();
+            for (const line of (failure.stdout ?? '').split(/\r?\n/)) {
+                diagnostics.add(line, 'stdout');
+            }
+            for (const line of (failure.stderr ?? '').split(/\r?\n/)) {
+                diagnostics.add(line, 'stderr');
+            }
+            const reason = failure.signal ? `signal ${failure.signal}` :
+                typeof failure.code === 'number' ? `exit code ${failure.code}` :
+                    failure.code ?? failure.message;
+            this.logger.error(
+                `[${this.streamerName}] Python volume ${volume} failed for ${this.homepodId} (${reason})` +
+                diagnostics.suffix(),
+            );
+            throw err;
+        }
     }
 
     public async playFile(filePath: string, volume: number): Promise<boolean> {
+        const context = `file playback ${filePath} on ${this.homepodId}`;
+        if (!this.validPlaybackVolume(volume, context)) {
+            return false;
+        }
         // Prefer the shared warm worker (held pyatv connection) when available,
         // falling back to the per-press spawn path below if it is down or fails.
         if (this.warmPlayer && this.warmPlayer.isReady()) {
@@ -105,95 +149,19 @@ export class AirPlayDevice {
 
         this.debug(`[${this.streamerName}] Child: python3 ${streamParams.join(' ')}`);
 
-        this.streaming = child.spawn(
-            'python3',
-            streamParams,
-            { cwd: this.pluginPath, env: { ...process.env } },
-        );
-
-        this.streaming.stdout!.on('data', (data) => {
-            this.debug(`[${this.streamerName}] Streaming data: ${data}`);
-        });
-
-        this.streaming.on('exit', async (code, signal) => {
-            this.debug(`[${this.streamerName}] Streaming exit: code ${code} signal ${signal}`);
-            const streamExited = true;
-            await this.endStreaming(streamExited);
-        });
-
-        this.streaming.stderr!.on('data', (data) => {
-            this.debug(`[${this.streamerName}] Streaming data: ${data}`);
-        });
-
-        this.debug(`[${this.streamerName}] Started heartbeat ${this.heartbeat}`);
-
-        this.debug(`[${this.streamerName}] Spawn streaming: ${this.streaming.pid}`);
-        this.logger.info(`[${this.streamerName}] Started file streaming ${filePath}`);
-        return true;
+        return !!this.launchPlayback(streamParams, context);
     }
 
     public async playStream(streamUrl: string, streamName: string, volume: number): Promise<boolean> {
-        this.streamingRetries = 0;
-        const heartbeat = this.handleHearbeat.bind(this);
-        const heartbeatFailed = async (): Promise<void> => {
-            //identify reason and restart streaming...
-            const title = await this.getPlaybackTitle();
-            this.debug(`[${this.streamerName}] Received from device: ${this.homepodId}; Title: ${title}`);
-            const restartStreaming = false;
-            if (restartStreaming) {
-                //need to restart streaming, after some delay
-                await delay(this.STREAMING_RESTART_TIMEOUT * this.streamingRetries, 0);
-                await this.startStreaming(streamUrl, streamName, volume, heartbeat, heartbeatFailed);
-            } else {
-                //device is used to play something else, need to change state to "STOPPED"
-                await this.endStreaming();
-                this.logger.info(`[${this.streamerName}] Streaming finished - restart canceled`);
-            }
-        };
-
+        const context = `radio playback ${streamName} (${streamUrl}) on ${this.homepodId}`;
+        if (!this.validPlaybackVolume(volume, context)) {
+            return false;
+        }
         if (this.isPlaying()) {
-            await this.endStreaming();
+            this.endStreaming();
             this.logger.info(`[${this.streamerName}] Previous streaming finished`);
-            return await this.startStreaming(streamUrl, streamName, volume, heartbeat, heartbeatFailed);
-        } else {
-            return await this.startStreaming(streamUrl, streamName, volume, heartbeat, heartbeatFailed);
         }
-    }
 
-    /**
-     * Streaming crash monitoring/prevention
-     */
-    private async handleHearbeat(heatbeatType: string, heartbeatFailed: () => Promise<void>): Promise<void> {
-        this.debug(`[${this.streamerName}] Playback heartbeat, source: ${heatbeatType}`);
-        if (!this.isPlaying()) {
-            this.logger.info(
-                `[${this.streamerName}] Playback heartbeat ignored (${heatbeatType}) - streaming stopped`,
-            );
-            this.logger.info(`[${this.streamerName}] Cleared heartbeat ${this.heartbeat} - streaming stopped`);
-            clearInterval(this.heartbeat);
-            this.heartbeat = undefined;
-            return;
-        }
-        if (heatbeatType !== 'heartbeat') {
-            this.lastSeen = Date.now();
-            this.streamingRetries = 0;
-        } else {
-            const diffMs = Date.now() - this.lastSeen;
-            this.debug(`[${this.streamerName}] Playback heartbeat, diff: ${diffMs}ms`);
-            if (diffMs > this.LAST_SEEN_THRESHOLD_MS) {
-                this.debug(`[${this.streamerName}] Playback heartbeat failed`);
-                await heartbeatFailed();
-            }
-        }
-    }
-
-    private async startStreaming(
-        streamUrl: string,
-        streamName: string,
-        volume: number,
-        heartbeat: (source: string, heartbeatFailed: () => Promise<void>) => Promise<void>,
-        heartbeatFailed: () => Promise<void>,
-    ): Promise<boolean> {
         // create pipe for the command:
         const scriptPath = path.resolve(path.dirname(__filename), '..', 'stream.py');
 
@@ -220,67 +188,125 @@ export class AirPlayDevice {
 
         this.logger.debug(`[${this.streamerName}] Child: python3 ${streamParams.join(' ')}`);
 
-        this.streaming = child.spawn(
-            'python3',
-            streamParams,
-            { cwd: this.pluginPath, env: { ...process.env } },
-        );
-
-        this.streaming.stdout!.on('data', (data) => {
-            this.debug(`[${this.streamerName}] Streaming data: ${data}`);
-            heartbeat('streaming', heartbeatFailed);
+        let lastSeen = Date.now();
+        const playback = this.launchPlayback(streamParams, context, () => {
+            lastSeen = Date.now();
         });
-
-        this.streaming.on('exit', async (code, signal) => {
-            this.debug(`[${this.streamerName}] Streaming exit: code ${code} signal ${signal}`);
-            const streamExited = true;
-            await this.endStreaming(streamExited);
-        });
-
-        this.streaming.stderr!.on('data', (data) => {
-            this.debug(`[${this.streamerName}] Streaming data: ${data}`);
-            heartbeat('streaming', heartbeatFailed);
-        });
-
-        if (this.heartbeat !== undefined) {
-            this.debug(`[${this.streamerName}] Cleared heartbeat ${this.heartbeat} - previous timer`);
-            clearInterval(this.heartbeat);
-            this.heartbeat = undefined;
+        if (!playback) {
+            return false;
         }
 
         this.heartbeat = setInterval(() => {
-            heartbeat('heartbeat', heartbeatFailed);
+            if (this.streaming === playback && Date.now() - lastSeen > this.LAST_SEEN_THRESHOLD_MS) {
+                void this.checkHeartbeat(playback, context);
+            }
         }, this.HEARTBEAT_TIMEOUT);
-
-        this.debug(`[${this.streamerName}] Started heartbeat ${this.heartbeat}`);
-
-        this.debug(`[${this.streamerName}] Spawn streaming: ${this.streaming.pid}`);
-        this.logger.info(`[${this.streamerName}] Started streaming ${streamUrl}`);
         return true;
     }
 
-    private async endStreaming(streamExited: boolean = false): Promise<boolean> {
-        try {
-            this.warmPlaying = false;
-            if (this.streaming === undefined) {
-                this.debug(`[${this.streamerName}] End streaming: streaming: ${this.streaming}`);
-                return Promise.resolve(true);
-            }
-            this.debug(`[${this.streamerName}] Killing process: streaming: ${this.streaming.pid}`);
+    private validPlaybackVolume(volume: number, context: string): boolean {
+        if (Number.isFinite(volume) && volume >= 0) {
+            return true;
+        }
+        this.logger.error(`[${this.streamerName}] Invalid requested volume ${volume} for ${context}`);
+        return false;
+    }
 
-            this.debug(`[${this.streamerName}] Cleared heartbeat ${this.heartbeat} - stop requested`);
+    private launchPlayback(
+        args: string[],
+        context: string,
+        onOutput?: () => void,
+    ): child.ChildProcess | undefined {
+        let playback: child.ChildProcessWithoutNullStreams;
+        try {
+            playback = child.spawn('python3', args, { cwd: this.pluginPath, env: { ...process.env } });
+        } catch (err) {
+            this.logger.error(`[${this.streamerName}] Could not launch Python for ${context}: ${err}`);
+            return undefined;
+        }
+
+        clearInterval(this.heartbeat);
+        this.heartbeat = undefined;
+        this.streaming = playback;
+
+        const diagnostics = new PythonDiagnostics();
+        for (const pipe of ['stdout', 'stderr'] as const) {
+            playback[pipe].on('data', (data) => {
+                this.debug(`[${this.streamerName}] Streaming data: ${data}`);
+                if (this.streaming === playback) {
+                    onOutput?.();
+                }
+            });
+            createInterface({ input: playback[pipe], crlfDelay: Infinity }).on('line', (line) => {
+                diagnostics.add(line, pipe);
+            });
+        }
+
+        let processError: Error | undefined;
+        playback.once('spawn', () => {
+            if (this.streaming === playback) {
+                this.logger.info(`[${this.streamerName}] Started ${context}`);
+            }
+        });
+        playback.on('error', (err) => {
+            processError ??= err;
+            this.clearPlayback(playback);
+        });
+        playback.once('exit', () => this.clearPlayback(playback));
+        // Close follows exit/error and includes any diagnostics still in the pipes.
+        playback.once('close', (code, signal) => {
+            this.clearPlayback(playback);
+            const stopped = signal === 'SIGKILL' && this.stopRequested.has(playback);
+            if (processError || (!stopped && (signal || code !== 0))) {
+                const reason = processError ? processError.message : signal ? `signal ${signal}` : `exit code ${code}`;
+                this.logger.error(`[${this.streamerName}] Python failed for ${context} (${reason})` + diagnostics.suffix());
+            }
+        });
+        return playback;
+    }
+
+    private async checkHeartbeat(playback: child.ChildProcess, context: string): Promise<void> {
+        try {
+            const title = await this.getPlaybackTitle();
+            this.debug(`[${this.streamerName}] Received from device: ${this.homepodId}; Title: ${title}`);
+            if (this.streaming === playback) {
+                this.endStreaming();
+                this.logger.info(`[${this.streamerName}] Streaming finished - restart canceled`);
+            }
+        } catch (err) {
+            if (this.streaming === playback) {
+                this.logger.error(`[${this.streamerName}] Heartbeat check failed for ${context}: ${err}`);
+            }
+        }
+    }
+
+    private clearPlayback(playback: child.ChildProcess): void {
+        if (this.streaming === playback) {
+            this.streaming = undefined;
             clearInterval(this.heartbeat);
             this.heartbeat = undefined;
-
-            if (!streamExited) {
-                await this.killProcess(this.streaming.pid!);
-            }
-            this.streaming = undefined;
-        } catch (err) {
-            this.logger.error(`[${this.streamerName}] Error while trying to stop: ${err}`);
-            this.streaming = undefined;
         }
-        return Promise.resolve(true);
+    }
+
+    private endStreaming(): void {
+        this.warmPlaying = false;
+        const playback = this.streaming;
+        if (!playback) {
+            return;
+        }
+        this.clearPlayback(playback);
+        if (playback.pid === undefined) {
+            return;
+        }
+
+        try {
+            process.kill(playback.pid, 'SIGKILL');
+            this.stopRequested.add(playback);
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'ESRCH') {
+                this.logger.error(`[${this.streamerName}] Error stopping playback on ${this.homepodId}: ${err}`);
+            }
+        }
     }
 
     public async stop(): Promise<boolean> {
@@ -289,7 +315,7 @@ export class AirPlayDevice {
             return true;
         }
 
-        await this.endStreaming();
+        this.endStreaming();
         this.logger.info(`[${this.streamerName}] Streaming finished - stop requested`);
         return true;
     }

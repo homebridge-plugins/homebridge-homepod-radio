@@ -168,6 +168,15 @@ test('volume notifications reach only the target, preserve zero-as-unchanged, an
     shutdown();
 });
 
+test('a failed standalone volume change keeps the previous accessory value', async (t) => {
+    const failure = new Error('speaker rejected volume');
+    t.mock.method(AirPlayDevice.prototype, 'setVolume', async () => { throw failure; });
+    const { platform } = await launch(t, { homepodId: 'A' });
+    const volume = new HomepodVolumeAccessory(platform, new Accessory('A Volume', 'volume'), 'A');
+    await assert.rejects(volume.setCurrentVolume(40), failure);
+    assert.equal(await volume.getCurrentVolume(), 25);
+});
+
 test('HTTP playback targets the default and stops only its content; HTTP can be disabled', async (t) => {
     const dir = await mkdtemp(join(tmpdir(), 'homepod-routing-'));
     t.after(() => rm(dir, { recursive: true, force: true }));

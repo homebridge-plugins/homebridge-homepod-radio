@@ -126,8 +126,9 @@ export class HomepodVolumeAccessory implements AccessoryPlugin, PlaybackStreamer
      */
     async setCurrentVolume(value: CharacteristicValue): Promise<void> {
         this.platform.logger.info(`[${this.streamerName()}] Triggered SET CurrentVolume: ${value}`);
-        this.currentVolume = parseInt('' + value);
-        await this.device.setVolume(this.currentVolume);
+        const volume = parseInt('' + value);
+        await this.device.setVolume(volume);
+        this.currentVolume = volume;
     }
 
     streamerName(): string {
