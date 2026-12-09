@@ -196,9 +196,16 @@ export class AirPlayDevice {
             return false;
         }
 
-        this.heartbeat = setInterval(() => {
-            if (this.streaming === playback && Date.now() - lastSeen > this.LAST_SEEN_THRESHOLD_MS) {
-                void this.checkHeartbeat(playback, context);
+        let heartbeatInFlight = false;
+        this.heartbeat = setInterval(async () => {
+            if (heartbeatInFlight || this.streaming !== playback || Date.now() - lastSeen <= this.LAST_SEEN_THRESHOLD_MS) {
+                return;
+            }
+            heartbeatInFlight = true;
+            try {
+                await this.checkHeartbeat(playback, context);
+            } finally {
+                heartbeatInFlight = false;
             }
         }, this.HEARTBEAT_TIMEOUT);
         return true;
@@ -299,10 +306,11 @@ export class AirPlayDevice {
             return;
         }
 
+        this.stopRequested.add(playback);
         try {
             process.kill(playback.pid, 'SIGKILL');
-            this.stopRequested.add(playback);
         } catch (err) {
+            this.stopRequested.delete(playback);
             if ((err as NodeJS.ErrnoException).code !== 'ESRCH') {
                 this.logger.error(`[${this.streamerName}] Error stopping playback on ${this.homepodId}: ${err}`);
             }

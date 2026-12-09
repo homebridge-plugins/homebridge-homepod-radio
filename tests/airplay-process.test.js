@@ -71,6 +71,39 @@ test('a failing file reports drained Python diagnostics from both pipes', async 
     assert.doesNotMatch(errors[0], /routine output/);
 });
 
+test('a termination observed during signal delivery is already marked as intentional', async (t) => {
+    const { device, children, errors } = setup(t);
+    await device.playFile('/media/story.mp3', 0);
+    const playback = children[0];
+    playback.pid = 12345;
+    t.mock.method(process, 'kill', () => {
+        playback.emit('exit', null, 'SIGKILL');
+        playback.emit('close', null, 'SIGKILL');
+        return true;
+    });
+
+    await device.stop();
+    assert.equal(device.isPlaying(), false);
+    assert.deepEqual(errors, []);
+});
+
+test('failed signal delivery leaves a subsequent SIGKILL visible as a failure', async (t) => {
+    const { device, children, errors } = setup(t);
+    await device.playFile('/media/story.mp3', 0);
+    const playback = children[0];
+    playback.pid = 12345;
+    t.mock.method(process, 'kill', () => {
+        throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+    });
+
+    await device.stop();
+    playback.emit('exit', null, 'SIGKILL');
+    await close(playback, null, 'SIGKILL');
+    assert.equal(errors.length, 2);
+    assert.match(errors[0], /Error stopping playback.*operation not permitted/);
+    assert.match(errors[1], /Python failed.*story\.mp3.*SIGKILL/);
+});
+
 test('intentional stop is quiet and stale child events leave the new radio heartbeat running', async (t) => {
     const { device, children, errors } = setup(t);
     const kill = t.mock.method(process, 'kill', () => true);
@@ -96,6 +129,81 @@ test('intentional stop is quiet and stale child events leave the new radio heart
     assert.equal(device.heartbeat, undefined);
     assert.equal(errors.length, 1);
     assert.match(errors[0], /New .*Living Room.*SIGTERM/);
+});
+
+function setupHeartbeat(t) {
+    const fixture = setup(t);
+    const ticks = [];
+    let now = 0;
+    t.mock.method(Date, 'now', () => now);
+    t.mock.method(globalThis, 'setInterval', (callback) => {
+        ticks.push(callback);
+        return ticks.length;
+    });
+    t.mock.method(globalThis, 'clearInterval', () => {});
+    return { ...fixture, ticks, expireHeartbeat: () => { now += 15_000; } };
+}
+
+test('heartbeat ticks cannot overlap for a playback process', async (t) => {
+    const { device, children, ticks, expireHeartbeat } = setupHeartbeat(t);
+    const pending = Promise.withResolvers();
+    const title = t.mock.method(device, 'getPlaybackTitle', () => pending.promise);
+    await device.playStream('https://example.com/radio', 'Morning', 0);
+    expireHeartbeat();
+    const firstCheck = ticks[0]();
+    await ticks[0]();
+    assert.equal(title.mock.callCount(), 1);
+
+    pending.resolve('Another song');
+    await firstCheck;
+    assert.equal(device.isPlaying(), false);
+    await close(children[0], 0);
+});
+
+test('a delayed heartbeat cannot stop replacement playback or block its own check', async (t) => {
+    const { device, children, ticks, expireHeartbeat, errors } = setupHeartbeat(t);
+    const oldTitle = Promise.withResolvers();
+    const newTitle = Promise.withResolvers();
+    const title = t.mock.method(device, 'getPlaybackTitle', () => newTitle.promise);
+    title.mock.mockImplementationOnce(() => oldTitle.promise);
+    await device.playStream('https://example.com/old', 'Old', 0);
+    expireHeartbeat();
+    const oldCheck = ticks[0]();
+
+    await device.playStream('https://example.com/new', 'New', 0);
+    const heartbeat = device.heartbeat;
+    expireHeartbeat();
+    const newCheck = ticks[1]();
+    assert.equal(title.mock.callCount(), 2);
+
+    oldTitle.resolve('Old title');
+    await oldCheck;
+    assert.equal(device.isPlaying(), true);
+    assert.equal(device.heartbeat, heartbeat);
+    await close(children[0], 0);
+    assert.deepEqual(errors, []);
+
+    newTitle.resolve('New title');
+    await newCheck;
+    assert.equal(device.isPlaying(), false);
+    await close(children[1], 0);
+});
+
+test('a rejected heartbeat check releases the guard for the next tick', async (t) => {
+    const { device, children, ticks, expireHeartbeat, errors } = setupHeartbeat(t);
+    const title = t.mock.method(device, 'getPlaybackTitle', async () => 'Another song');
+    title.mock.mockImplementationOnce(async () => { throw new Error('title lookup failed'); });
+    await device.playStream('https://example.com/radio', 'Morning', 0);
+    expireHeartbeat();
+    await ticks[0]();
+    assert.equal(device.isPlaying(), true);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /Heartbeat check failed.*title lookup failed/);
+
+    await ticks[0]();
+    assert.equal(title.mock.callCount(), 2);
+    assert.equal(device.isPlaying(), false);
+    await close(children[0], 0);
 });
 
 test('invalid configured volume does not start playback', async (t) => {
