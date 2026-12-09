@@ -41,6 +41,7 @@ try:
     from playback_lifecycle import (
         ReceiverCleanupError, close_receiver, playback_input, stream_with_receiver_cleanup,
     )
+    from receiver_connection import connect_receiver
     _PYATV_IMPORT_ERROR = None
 except ImportError as ex:
     pyatv = None
@@ -94,7 +95,7 @@ class WarmConnection:
             return self.atv
         conf = await self._scan()
         _LOGGER.info("connecting to %s", conf.address)
-        self.atv = await pyatv.connect(conf, self.loop)
+        self.atv = await connect_receiver(conf, self.loop)
         _LOGGER.info("connected; holding connection warm")
         return self.atv
 

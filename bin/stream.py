@@ -32,6 +32,7 @@ from playback_lifecycle import (
     stream_with_receiver_cleanup,
 )
 from radio_fetch import fetch_radio_url
+from receiver_connection import connect_receiver
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -191,7 +192,7 @@ class AtvWrapper:
         conf = atvs[0]
 
         self.logger.info(f"* Connecting to {conf.address}")
-        self.atv = await pyatv.connect(conf, self.loop)
+        self.atv = await connect_receiver(conf, self.loop)
 
         push_listener = PushUpdatePrinter()
         device_listener = DeviceUpdatePrinter(self.logger)
