@@ -72,6 +72,46 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await self.connect_to(name)
         self.connect.assert_not_awaited()
 
+
+    async def test_homeview_warmup_and_reconnect_reload_storage(self):
+        name = "Living Room HomeView"
+        receiver = self.receiver(name, worker.Protocol.RAOP)
+        self.scan.return_value = [receiver]
+        device = Mock()
+        device.close.return_value = set()
+        self.connect.return_value = device
+        with TemporaryDirectory() as folder:
+            file = Path(folder) / "pairing.json"
+            connection = worker.WarmConnection(name, self.loop, str(file))
+            for credential in ("first-credential", "updated-credential"):
+                file.write_text(json.dumps({
+                    "version": 1,
+                    "devices": [{"protocols": {"raop": {"credentials": credential}}}],
+                }), encoding="utf-8")
+                self.scan.reset_mock()
+                self.connect.reset_mock()
+                self.assertIs(await connection.ensure_connected(), device)
+                self.assertIs(await connection.ensure_connected(), device)
+                storage = self.connect.await_args.kwargs["storage"]
+                self.assertEqual(storage.storage_model.devices[0].protocols.raop.credentials, credential)
+                self.scan.assert_awaited_once_with(self.loop, timeout=5, storage=storage)
+                self.connect.assert_awaited_once_with(receiver, self.loop, storage=storage)
+                await connection.close()
+
+    async def test_missing_homeview_storage_reports_configuration_error(self):
+        with TemporaryDirectory() as folder:
+            file = Path(folder) / "missing.json"
+            connection = worker.WarmConnection("HomeView", self.loop, str(file))
+            with patch.object(worker, "_out") as reply, self.assertLogs(worker._LOGGER, level="ERROR"):
+                await worker.handle_play(connection, {"id": "1", "file": "sample.mp3", "volume": 25})
+            self.assertEqual(reply.call_args.args[0], {
+                "id": "1", "ok": False,
+                "error": f"Could not load HomeView pairing credentials file: {file}",
+            })
+        self.scan.assert_not_awaited()
+        self.connect.assert_not_awaited()
+
+
 class WarmWorkerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.device = Mock()

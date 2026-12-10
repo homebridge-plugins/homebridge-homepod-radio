@@ -12,7 +12,7 @@ import { WarmPlayer } from '../dist/lib/warmPlayer.js';
 import { PlaybackController } from '../dist/lib/playbackController.js';
 import { HomepodRadioPlatformWebActions } from '../dist/platformWebActions.js';
 
-function setup(t, ready = true) {
+function setup(t, ready = true, storageFile) {
     const logger = { debug() {}, info() {}, warn() {}, error() {} };
     const children = [];
     const spawn = t.mock.method(child, 'spawn', () => {
@@ -25,11 +25,11 @@ function setup(t, ready = true) {
         return process;
     });
     syncBuiltinESMExports();
-    const warm = new WarmPlayer('Living Room', logger, false);
+    const warm = new WarmPlayer('Living Room', logger, false, storageFile);
     t.mock.method(warm, 'getPlayDuration', async () => 1);
     warm.start();
     const worker = children[0];
-    const device = new AirPlayDevice('Living Room', logger, false, 'News', undefined, undefined, warm);
+    const device = new AirPlayDevice('Living Room', logger, false, 'News', undefined, undefined, warm, storageFile);
     const reply = (message) => worker.stdout.write(JSON.stringify(message) + '\n');
     if (ready) {
         reply({ event: 'ready' });
@@ -57,6 +57,18 @@ test('an undispatched request falls back to the cold script with the requested v
     assert.equal(spawn.mock.callCount(), 2);
     assert.match(spawn.mock.calls[1].arguments[1][0], /stream\.py$/);
     assert.deepEqual(spawn.mock.calls[1].arguments[1].slice(-2), ['--volume', '25']);
+});
+
+test('HomeView warm worker and its cold fallback use the same storage file', async (t) => {
+    const file = '/homebridge/paired devices.json';
+    const { device, spawn } = setup(t, false, file);
+    assert.equal(await device.playFile('test.m3u', 25), true);
+    assert.equal(spawn.mock.callCount(), 2);
+    for (const { arguments: [, args] } of spawn.mock.calls) {
+        const storageArg = args.indexOf('--storage-filename');
+        assert.ok(storageArg >= 0);
+        assert.equal(args[storageArg + 1], file);
+    }
 });
 
 test('only explicit pre-playback unavailability permits fallback after dispatch', async (t) => {

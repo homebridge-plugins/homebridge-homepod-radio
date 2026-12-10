@@ -62,7 +62,9 @@ export class HomepodRadioPlatform implements DynamicPlatformPlugin {
             if (this.platformConfig.keepConnectionWarm) {
                 const audioHomepodIds = new Set(this.platformConfig.audioFiles.flatMap((file) => file.homepodIds));
                 for (const homepodId of audioHomepodIds) {
-                    const player = new WarmPlayer(homepodId, this.logger, this.platformConfig.verboseMode);
+                    const player = new WarmPlayer(
+                        homepodId, this.logger, this.platformConfig.verboseMode, this.platformConfig.homeViewCredentialsFile,
+                    );
                     this.warmPlayers.set(homepodId, player);
                     player.start();
                 }

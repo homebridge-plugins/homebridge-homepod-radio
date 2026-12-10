@@ -61,6 +61,8 @@ export class AirPlayDevice {
     private readonly debug: (message: string, ...parameters: any[]) => void;
     private readonly pluginPath: string;
 
+    private readonly storageArgs: string[];
+
     constructor(
         private readonly homepodId: string,
         private readonly logger: Logger,
@@ -69,7 +71,9 @@ export class AirPlayDevice {
         private readonly streamMetadataUrl?: string,
         private readonly streamArtworkUrl?: string,
         private readonly warmPlayer?: WarmPlayer,
+        homeViewCredentialsFile?: string,
     ) {
+        this.storageArgs = homeViewCredentialsFile ? ['--storage-filename', homeViewCredentialsFile] : [];
         this.debug = this.verboseMode ? this.logger.info.bind(this.logger) : this.logger.debug.bind(this.logger);
         this.pluginPath = path.resolve(path.dirname(__filename), '..', '..');
     }
@@ -79,7 +83,7 @@ export class AirPlayDevice {
         const isIdentifier = /^[0-9a-f]{12}$/i.test(this.homepodId)
             || /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}(?=\n?$)/i.test(this.homepodId);
         const selector = isIdentifier ? '--id' : '--name';
-        const result = await execFileAsync('atvremote', [selector, this.homepodId, 'title'], {
+        const result = await execFileAsync('atvremote', [selector, this.homepodId, ...this.storageArgs, 'title'], {
             timeout: AirPlayDevice.PLAYBACK_TITLE_TIMEOUT_MS,
             killSignal: 'SIGKILL',
         });
@@ -89,7 +93,7 @@ export class AirPlayDevice {
     public async setVolume(volume: number): Promise<void> {
         const scriptPath = path.resolve(path.dirname(__filename), '..', 'stream.py');
         try {
-            await execFileAsync('python3', [scriptPath, '--id', this.homepodId, '--volume', String(volume)]);
+            await execFileAsync('python3', [scriptPath, '--id', this.homepodId, '--volume', String(volume), ...this.storageArgs]);
         } catch (err) {
             const failure = err as NodeJS.ErrnoException & {
                 stdout?: string;
@@ -158,6 +162,7 @@ export class AirPlayDevice {
             scriptPath,
             '--id',
             this.homepodId,
+            ...this.storageArgs,
             '--title',
             this.streamerName,
             '--album',
@@ -193,6 +198,7 @@ export class AirPlayDevice {
             scriptPath,
             '--id',
             this.homepodId,
+            ...this.storageArgs,
             '--title',
             streamName,
             '--album',

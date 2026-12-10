@@ -40,6 +40,8 @@ export class HomepodRadioPlatformAccessory implements PlaybackStreamer {
             this.streamerName(),
             radio.metadataUrl,
             radio.artworkUrl,
+            undefined,
+            platform.platformConfig.homeViewCredentialsFile,
         );
         const accessoryFileName = `${PLUGIN_NAME}-${this.accessory.UUID}.status.json`;
         const accessoryPath = path.join(os.homedir(), '.homebridge', accessoryFileName);

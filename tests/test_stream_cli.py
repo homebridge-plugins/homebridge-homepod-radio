@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
 from pyatv import exceptions as atv_exceptions
+from pyatv.storage.file_storage import FileStorage
 from pyatv.support.rtsp import RtspSession
 
 from miniaudio import DecodeError
@@ -74,6 +75,65 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(stream._LOGGER, level="ERROR"):
             self.assertFalse(await self.connect_to(name))
         self.connect.assert_not_awaited()
+
+
+    async def test_homeview_cli_loads_native_storage_for_file_radio_and_volume(self):
+        identifier = "4a:A8:53:82:93:7c"
+        receiver = self.receiver(identifier, stream.Protocol.RAOP, stream.Protocol.AirPlay)
+        device = Mock()
+        device.close.return_value = set()
+        device.audio.set_volume = AsyncMock()
+        self.connect.return_value = device
+        with TemporaryDirectory() as folder:
+            credentials = Path(folder) / "pairing credentials.json"
+            credentials.write_text(
+                '{"version":1,"devices":[{"protocols":{'
+                '"raop":{"identifier":"4aA85382937c","credentials":"raop-credential"},'
+                '"airplay":{"identifier":"4a:A8:53:82:93:7c","credentials":"airplay-credential","mrp_tunnel":"force"}'
+                '}}]}',
+                encoding="utf-8",
+            )
+            for action in (["--file", "sample.mp3"], ["--stream_url", "https://example.com/live"], []):
+                with self.subTest(action=action):
+                    self.scan.reset_mock(side_effect=True)
+                    self.connect.reset_mock()
+                    device.audio.set_volume.reset_mock()
+                    # Stop radio after its pre-play volume stage, before launching ffmpeg.
+                    device.audio.set_volume.side_effect = OSError("volume unavailable") if "--stream_url" in action else None
+                    self.scan.side_effect = [[], [receiver]]
+                    args = ["stream.py", "--id", identifier, "--storage-filename", str(credentials), "--volume", "25", *action]
+                    with patch.object(sys, "argv", args), \
+                            patch.object(stream.AtvStreamer, "internal_stream_file", new_callable=AsyncMock, return_value=0):
+                        result = await stream.appstart(self.loop)
+                    self.assertEqual(result, 1 if "--stream_url" in action else 0)
+                    storage = self.connect.await_args.kwargs["storage"]
+                    self.assertIsInstance(storage, FileStorage)
+                    settings = storage.storage_model.devices[0].protocols
+                    self.assertEqual(settings.raop.credentials, "raop-credential")
+                    self.assertEqual(settings.airplay.credentials, "airplay-credential")
+                    self.assertEqual(settings.airplay.mrp_tunnel.value, "force")
+                    self.assertEqual(self.scan.await_args_list, [
+                        call(self.loop, identifier=identifier, timeout=5, storage=storage),
+                        call(self.loop, timeout=5, storage=storage),
+                    ])
+                    self.connect.assert_awaited_once_with(receiver, self.loop, storage=storage)
+                    device.audio.set_volume.assert_any_await(25)
+
+    async def test_invalid_homeview_storage_fails_before_discovery(self):
+        with TemporaryDirectory() as folder:
+            corrupt = Path(folder) / "corrupt.json"
+            corrupt.write_text("invalid JSON", encoding="utf-8")
+            unsupported = Path(folder) / "unsupported.json"
+            unsupported.write_text('{"version":999,"devices":[]}', encoding="utf-8")
+            for file in (Path(folder) / "missing.json", corrupt, unsupported, Path(folder)):
+                with self.subTest(file=file):
+                    args = ["stream.py", "--id", "HomeView", "--storage-filename", str(file), "--volume", "25"]
+                    with patch.object(sys, "argv", args), self.assertLogs(stream._LOGGER, level="ERROR") as logs:
+                        self.assertEqual(await stream.appstart(self.loop), 1)
+                    self.assertIn(f"Could not load HomeView pairing credentials file: {file}", logs.output[-1])
+        self.scan.assert_not_awaited()
+        self.connect.assert_not_awaited()
+
 
 class StreamCliTests(unittest.TestCase):
     def run_cli(self, *arguments):

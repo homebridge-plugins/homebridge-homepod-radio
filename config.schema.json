@@ -20,6 +20,22 @@
                 "default": "",
                 "required": false
             },
+            "isHomeView": {
+                "title": "Is HomeView",
+                "type": "boolean",
+                "default": false,
+                "required": false
+            },
+            "homeViewCredentialsFile": {
+                "title": "HomeView Pairing Credentials File",
+                "description": "Path to the pyatv pairing file as seen by Homebridge.",
+                "type": "string",
+                "pattern": "\\S",
+                "required": true,
+                "condition": {
+                    "functionBody": "return model.isHomeView === true;"
+                }
+            },
             "serialNumber": {
                 "title": "Serial Number",
                 "type": "string",

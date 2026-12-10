@@ -32,11 +32,13 @@ import logging
 import os
 import re
 import sys
+from typing import Optional
 
 try:
     import pyatv
     from pyatv.const import Protocol
     from pyatv.interface import MediaMetadata
+    from homeview_storage import storage_options
     from playback_errors import FILE_PLAYBACK_ERRORS, MAX_ATTEMPTS, is_recoverable
     from playback_lifecycle import (
         ReceiverCleanupError, close_receiver, playback_input, stream_with_receiver_cleanup,
@@ -65,13 +67,15 @@ class DeviceUnavailable(Exception):
 class WarmConnection:
     """Owns a single, reused pyatv connection to the target device."""
 
-    def __init__(self, identifier: str, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(self, identifier: str, loop: asyncio.AbstractEventLoop,
+                 storage_filename: Optional[str] = None) -> None:
         self.identifier = identifier
+        self.storage_filename = storage_filename
         self.loop = loop
         self.atv = None
         self.stopping = False
 
-    async def _scan(self):
+    async def _scan(self, storage):
         # Mirror stream.py: scan by 12-hex id / MAC first, then fall back to an exact name with RAOP.
         ident_regex = re.compile(r"^[0-9A-Fa-f]{12}$")
         mac_regex = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
@@ -80,10 +84,10 @@ class WarmConnection:
             self.identifier
         ):
             _LOGGER.info("scanning by id/MAC: %s", self.identifier)
-            atvs = await pyatv.scan(self.loop, identifier=self.identifier, timeout=5)
+            atvs = await pyatv.scan(self.loop, identifier=self.identifier, timeout=5, **storage)
         if not atvs:
             _LOGGER.info("scanning by name: %s", self.identifier)
-            found = await pyatv.scan(self.loop, timeout=5)
+            found = await pyatv.scan(self.loop, timeout=5, **storage)
             atvs = [
                 atv for atv in found
                 if atv.name == self.identifier and atv.get_service(Protocol.RAOP) is not None
@@ -95,9 +99,10 @@ class WarmConnection:
     async def ensure_connected(self):
         if self.atv is not None:
             return self.atv
-        conf = await self._scan()
+        storage = await storage_options(self.storage_filename, self.loop)
+        conf = await self._scan(storage)
         _LOGGER.info("connecting to %s", conf.address)
-        self.atv = await pyatv.connect(conf, self.loop)
+        self.atv = await pyatv.connect(conf, self.loop, **storage)
         _LOGGER.info("connected; holding connection warm")
         return self.atv
 
@@ -183,8 +188,8 @@ class WarmConnection:
                 await self.close()
 
 
-async def main_async(identifier: str) -> None:
-    conn = WarmConnection(identifier, asyncio.get_running_loop())
+async def main_async(identifier: str, storage_filename: Optional[str] = None) -> None:
+    conn = WarmConnection(identifier, asyncio.get_running_loop(), storage_filename)
     try:
         async with playback_input() as reader:
             await serve(conn, reader)
@@ -288,6 +293,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("-i", "--id", dest="id", required=True, help="device identifier")
     parser.add_argument("-v", "--verbose", action="store_true", dest="verbose")
+    parser.add_argument("--storage-filename", help="HomeView pyatv pairing credentials file")
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -302,7 +308,7 @@ def main() -> None:
         _LOGGER.error("Required dependency 'pyatv' was not found. Install it with: pip3 install pyatv")
         sys.exit(1)
 
-    asyncio.run(main_async(args.id))
+    asyncio.run(main_async(args.id, args.storage_filename))
 
 
 if __name__ == "__main__":
