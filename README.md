@@ -328,6 +328,8 @@ In pyatv 0.18.0, the RAOP pairing is sufficient for the cold and warm streaming 
 
 Keep the file with your persistent Homebridge data and make it readable by the Homebridge service. In Docker, copy it into a persistent bind mount or volume, for example the one mounted at `/homebridge`, and enter the **container path**, such as `/homebridge/homeview-pairing.json`, in the plugin settings.
 
+**You must restart Homebridge after updating or replacing the HomeView credentials file.** The warm worker loads the file once and keeps using the loaded credentials when it reconnects.
+
 ### Find HomePod Identifiers:
 
 Scan for devices:

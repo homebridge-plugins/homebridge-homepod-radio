@@ -71,6 +71,7 @@ class WarmConnection:
                  storage_filename: Optional[str] = None) -> None:
         self.identifier = identifier
         self.storage_filename = storage_filename
+        self._storage_load = None
         self.loop = loop
         self.atv = None
         self.stopping = False
@@ -99,7 +100,10 @@ class WarmConnection:
     async def ensure_connected(self):
         if self.atv is not None:
             return self.atv
-        storage = await storage_options(self.storage_filename, self.loop)
+        # Keep the initial load result (or error) until the worker restarts.
+        if self._storage_load is None:
+            self._storage_load = asyncio.create_task(storage_options(self.storage_filename, self.loop))
+        storage = await self._storage_load
         conf = await self._scan(storage)
         _LOGGER.info("connecting to %s", conf.address)
         self.atv = await pyatv.connect(conf, self.loop, **storage)
