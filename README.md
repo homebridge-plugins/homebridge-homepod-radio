@@ -301,6 +301,35 @@ Starting with various OS versions, Apple devices have started generating, by def
 
 Due to Apple's use of MAC address randomization and simply to make it easier to setup and read the plugin configuration, you can use the HomePod name (as displayed in the Home app) in the `HomePod Id` field, as well as any of the HomePod Identifiers. If you use the HomePod name, you will have to update the plugin configuration if you change it in the Home app.
 
+### HomeView pairing
+
+For HomeView, enable **Is HomeView** (`isHomeView`) and set **HomeView Pairing Credentials File** (`homeViewCredentialsFile`) to the absolute path of a native pyatv storage file. The toggle defaults to off. Homebridge uses this file for the targets configured in that platform instance.
+
+Create the file with `atvremote` on a machine that can discover the HomeView. The PIN pairing commands need the client-name header fix in [pyatv #2894](https://github.com/postlund/pyatv/pull/2894), which is still open. You can install the patched build in a separate environment for pairing:
+
+```sh
+python3 -m venv "$HOME/homeview-pairing"
+. "$HOME/homeview-pairing/bin/activate"
+python -m pip install 'pyatv @ git+https://github.com/JaviSoto/pyatv.git@fa9ef01dce9928e6be959b7f9b67d14a0c722b06'
+atvremote scan
+```
+
+Replace `Living Room HomeView` with the name shown by the scan, or replace `--name "$DEVICE"` with `--id "<identifier>"` using one of its reported identifiers. Run each pairing command separately and enter the PIN displayed on the HomeView. Use the same explicit storage filename for both pairings and the MRP tunnel setting.
+
+```sh
+DEVICE='Living Room HomeView'
+STORAGE="$HOME/homeview-pairing.json"
+atvremote --name "$DEVICE" --storage-filename "$STORAGE" --protocol raop pair
+atvremote --name "$DEVICE" --storage-filename "$STORAGE" --protocol airplay pair
+atvremote --name "$DEVICE" --storage-filename "$STORAGE" change_setting=protocols.airplay.mrp_tunnel,force
+```
+
+In pyatv 0.18.0, the RAOP pairing is sufficient for the cold and warm streaming paths, including setting the starting volume. Standalone volume control and the receiver-side title check also use the AirPlay pairing and forced MRP tunnel. This is based on pyatv's implementation and is pending confirmation on physical HomeView hardware. Homebridge can use stock pyatv 0.18.0 to consume the saved credentials.
+
+Keep the file with your persistent Homebridge data and make it readable by the Homebridge service. In Docker, copy it into a persistent bind mount or volume, for example the one mounted at `/homebridge`, and enter the **container path**, such as `/homebridge/homeview-pairing.json`, in the plugin settings.
+
+**You must restart Homebridge after updating or replacing the HomeView credentials file.** The warm worker loads the file once and keeps using the loaded credentials when it reconnects.
+
 ### Find HomePod Identifiers:
 
 Scan for devices:

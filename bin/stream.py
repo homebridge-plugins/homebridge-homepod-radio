@@ -16,6 +16,7 @@ from asyncio.streams import StreamReader
 from io import BufferedReader, BufferedReader
 from datetime import datetime
 from functools import partial
+from typing import Optional
 
 from urllib.parse import urlparse
 
@@ -26,6 +27,7 @@ from pyatv.scripts import (
     log_current_version,
 )
 
+from homeview_storage import storage_options
 from playback_errors import FILE_PLAYBACK_ERRORS, MAX_ATTEMPTS as _MAX_ATTEMPTS, is_recoverable
 from playback_lifecycle import (
     ReceiverCleanupError, close_receiver, finish_cleanup, playback_input,
@@ -146,10 +148,14 @@ class DeviceUpdatePrinter(DeviceListener):
 class AtvWrapper:
     """Internal ATV API wrapper"""
 
-    def __init__(self, atv_identifier: str, loop: asyncio.AbstractEventLoop, logger: logging.Logger) -> None:
+    def __init__(
+        self, atv_identifier: str, loop: asyncio.AbstractEventLoop, logger: logging.Logger,
+        storage_filename: Optional[str] = None,
+    ) -> None:
         self.atv = None
         self.raop_stream = None
         self.atv_identifier = atv_identifier
+        self.storage_filename = storage_filename
         self.loop = loop
         self.logger = logger
 
@@ -165,6 +171,7 @@ class AtvWrapper:
 
         self.logger.debug("* Discovering device on network...")
 
+        storage = await storage_options(self.storage_filename, self.loop)
         atvs = []
 
         # If atv_identifier format is '4AA85382937C' or '4A:A8:53:82:93:7C' scan by identifier
@@ -175,12 +182,12 @@ class AtvWrapper:
             mac_regex.match(self.atv_identifier)
         ):
             self.logger.info(f"Scanning by MAC: {self.atv_identifier}")
-            atvs = await pyatv.scan(self.loop, identifier=self.atv_identifier, timeout=5)    
+            atvs = await pyatv.scan(self.loop, identifier=self.atv_identifier, timeout=5, **storage)
 
         # Fall back to an exact name match on a device that advertises RAOP.
         if not atvs:
             self.logger.info(f"scanning by name: {self.atv_identifier}")
-            found = await pyatv.scan(self.loop, timeout=5)
+            found = await pyatv.scan(self.loop, timeout=5, **storage)
             atvs = [
                 atv for atv in found
                 if atv.name == self.atv_identifier and atv.get_service(Protocol.RAOP) is not None
@@ -193,7 +200,7 @@ class AtvWrapper:
         conf = atvs[0]
 
         self.logger.info(f"* Connecting to {conf.address}")
-        self.atv = await pyatv.connect(conf, self.loop)
+        self.atv = await pyatv.connect(conf, self.loop, **storage)
 
         push_listener = PushUpdatePrinter()
         device_listener = DeviceUpdatePrinter(self.logger)
@@ -225,8 +232,11 @@ class AtvWrapper:
 
 class AtvStreamer:
 
-    def __init__(self, atv_identifier: str, loop: asyncio.AbstractEventLoop, logger: logging.Logger) -> None:
-        self.atv = AtvWrapper(atv_identifier, loop, logger)
+    def __init__(
+        self, atv_identifier: str, loop: asyncio.AbstractEventLoop, logger: logging.Logger,
+        storage_filename: Optional[str] = None,
+    ) -> None:
+        self.atv = AtvWrapper(atv_identifier, loop, logger, storage_filename)
         self.loop = loop
         self.logger = logger
         self.streaming_finished = False
@@ -614,6 +624,7 @@ async def cli_handler(loop) -> int:
         dest="verbose",
     )
 
+    parser.add_argument("--storage-filename", help="HomeView pyatv pairing credentials file")
     args = parser.parse_args()
 
     loglevel = logging.INFO
@@ -638,7 +649,7 @@ async def cli_handler(loop) -> int:
                                  args.stream_timeout,
                                  int(args.volume) if args.volume else 0)
 
-    atvStreamer = AtvStreamer(args.id, loop, _LOGGER)
+    atvStreamer = AtvStreamer(args.id, loop, _LOGGER, args.storage_filename)
 
     if args.file_path is not None:
         play = partial(atvStreamer.stream_file, args.file_path, stream_config)

@@ -1,3 +1,4 @@
+import * as path from 'path';
 import { PlatformConfig } from 'homebridge';
 
 import { PLUGIN_MODEL, DEFAULT_KEEP_CONNECTION_WARM } from './platformConstants.js';
@@ -25,6 +26,8 @@ export interface AudioConfig {
 export class HomepodRadioPlatformConfig {
     public readonly name: string;
     public readonly homepodId: string;
+    public readonly isHomeView: boolean;
+    public readonly homeViewCredentialsFile?: string;
     public readonly serialNumber: string;
     public readonly verboseMode: boolean;
     public readonly radios: RadioConfig[];
@@ -46,6 +49,14 @@ export class HomepodRadioPlatformConfig {
             throw new Error('"homepodId" must be a non-blank string or omitted.');
         }
         this.homepodId = config.homepodId || '';
+        this.isHomeView = config.isHomeView === true;
+        if (this.isHomeView) {
+            const credentialsFile = config.homeViewCredentialsFile;
+            if (typeof credentialsFile !== 'string' || !credentialsFile.trim()) {
+                throw new Error('"homeViewCredentialsFile" must be a non-blank path when "isHomeView" is enabled.');
+            }
+            this.homeViewCredentialsFile = path.resolve(credentialsFile);
+        }
         this.serialNumber = config.serialNumber || `HPD-${this.homepodId}`;
         this.enableVolumeControl = (config.enableVolumeControl ??= false);
         this.verboseMode = (config.verboseMode ??= false);

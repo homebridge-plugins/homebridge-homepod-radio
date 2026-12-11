@@ -12,10 +12,10 @@ import { AirPlayDevice } from '../dist/lib/airplayDevice.js';
 import { HomepodRadioPlatformWebActions } from '../dist/platformWebActions.js';
 import { PlaybackController } from '../dist/lib/playbackController.js';
 
-function setup(t) {
+function setup(t, storageFile) {
     const errors = [];
     const logger = { error: (message) => errors.push(message), debug() {}, info() {} };
-    const device = new AirPlayDevice('Living Room', logger, false, 'News');
+    const device = new AirPlayDevice('Living Room', logger, false, 'News', undefined, undefined, undefined, storageFile);
     const children = [];
     const spawn = t.mock.method(child, 'spawn', () => {
         const playback = new EventEmitter();
@@ -50,6 +50,21 @@ test('an asynchronous Python launch error clears playback and logs once', async 
     assert.equal(device.isPlaying(), false);
     assert.equal(errors.length, 1);
     assert.match(errors[0], /Morning .*example\.com\/radio.*Living Room.*ENOENT/);
+});
+
+test('HomeView cold file and radio playback pass the configured storage file', async (t) => {
+    const file = '/homebridge/paired devices.json';
+    const { device, spawn, children } = setup(t, file);
+    await device.playFile('/media/story.mp3', 25);
+    await close(children[0], 0);
+    await device.playStream('https://example.com/radio', 'Morning', 25);
+    await close(children[1], 0);
+    for (const { arguments: [command, args] } of spawn.mock.calls) {
+        assert.equal(command, 'python3');
+        const storageArg = args.indexOf('--storage-filename');
+        assert.ok(storageArg >= 0);
+        assert.equal(args[storageArg + 1], file);
+    }
 });
 
 test('a failing file reports drained Python diagnostics from both pipes', async (t) => {
@@ -242,8 +257,35 @@ test('title lookup passes the configured name or identifier to atvremote', async
         ['4a:A8:53:82:93:7c', '--id'],
         ['4aA85382937c', '--id'],
     ]) {
-        const device = new AirPlayDevice(target, logger, false, 'News');
-        assert.deepEqual(JSON.parse(await device.getPlaybackTitle()), [selector, target, 'title']);
+        for (const file of [undefined, '/homebridge/paired devices.json']) {
+            const device = new AirPlayDevice(target, logger, false, 'News', undefined, undefined, undefined, file);
+            const storageArgs = file ? ['--storage-filename', file] : [];
+            assert.deepEqual(JSON.parse(await device.getPlaybackTitle()), [selector, target, ...storageArgs, 'title']);
+        }
+    }
+});
+
+test('standalone volume passes the storage file only when configured', async (t) => {
+    const { logger } = setup(t);
+    const dir = await mkdtemp(join(tmpdir(), 'radio-volume-'));
+    const argsFile = join(dir, 'args.json');
+    const originalPath = process.env.PATH;
+    t.after(async () => {
+        process.env.PATH = originalPath;
+        await rm(dir, { recursive: true, force: true });
+    });
+    await writeFile(join(dir, 'python3'), [
+        '#!/usr/bin/env node',
+        `require('node:fs').writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));`,
+    ].join('\n'), { mode: 0o755 });
+    process.env.PATH = dir + delimiter + originalPath;
+    for (const file of [undefined, '/homebridge/paired devices.json']) {
+        const device = new AirPlayDevice('Living Room', logger, false, 'News', undefined, undefined, undefined, file);
+        await device.setVolume(25);
+        const [script, ...args] = JSON.parse(await readFile(argsFile, 'utf8'));
+        const storageArgs = file ? ['--storage-filename', file] : [];
+        assert.match(script, /stream\.py$/);
+        assert.deepEqual(args, ['--id', 'Living Room', '--volume', '25', ...storageArgs]);
     }
 });
 
