@@ -63,7 +63,6 @@
             "audioFiles": {
                 "title": "Audio Buttons",
                 "type": "array",
-                "minItems": 0,
                 "items": {
                     "type": "object",
                     "title": " {{ value.name || 'New Audio Button' }}",
@@ -102,7 +101,6 @@
             "radios": {
                 "title": "Radio Speakers",
                 "type": "array",
-                "minItems": 0,
                 "items": {
                     "type": "object",
                     "title": " {{ value.name || 'New Radio' }}",
