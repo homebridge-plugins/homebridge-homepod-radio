@@ -45,7 +45,7 @@
   },
   "dependencies": {
     "audio-duration-lite": "^1.0.4",
-    "homebridge-lib": "^8.0.0"
+    "homebridge-lib": "^9.0.1"
   },
   "devDependencies": {
     "@eslint/js": "^9.21.0",
