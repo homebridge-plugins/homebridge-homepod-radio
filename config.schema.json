@@ -5,56 +5,50 @@
     "footerDisplay": "**pyatv** must be installed on your system for this plugin to work.",
     "schema": {
         "type": "object",
+        "required": [ "name" ],
         "properties": {
             "name": {
                 "title": "Platform Name",
                 "description": "Platform Name must be unique within the plugin",
                 "type": "string",
-                "required": true,
                 "default": "HomePod Mini Radio"
             },
             "homepodId": {
                 "title": "HomePod Id",
                 "description": "Fallback HomePod Id. Id can be MAC address (ex: '00-B0-D0-63-C2-26') or HK name (ex: 'Living Room HomePod')",
                 "type": "string",
-                "default": "",
-                "required": false
+                "default": ""
             },
             "serialNumber": {
                 "title": "Serial Number",
                 "type": "string",
                 "default": "",
-                "placeholder": "If not specified - HomePod Id will be used",
-                "required": false
+                "placeholder": "If not specified - HomePod Id will be used"
             },
             "mediaPath": {
                 "title": "Path to audio/playlist files",
                 "description": "Supported audio formats are MP3, WAV, FLAC, and OGG. Supported playlist formats are M3U and M3U8.",
                 "type": "string",
                 "default": "",
-                "placeholder": "If not specified - will search in user home dir",
-                "required": false
+                "placeholder": "If not specified - will search in user home dir"
             },
             "httpPort": {
                 "title": "Port for HTTP requests",
                 "description": "Port must be unique within the plugin",
                 "type": "number",
-                "default": "7654",
-                "placeholder": "If set to 0 - HTTP requests are ignored",
-                "required": false
+                "default": 7654,
+                "placeholder": "If set to 0 - HTTP requests are ignored"
             },
             "enableVolumeControl": {
                 "title": "Enable Volume Control",
                 "type": "boolean",
-                "default": "true",
-                "placeholder": "Enable Volume Control",
-                "required": false
+                "default": false,
+                "placeholder": "Enable Volume Control"
             },
             "volume": {
                 "title": "Volume",
                 "type": "integer",
                 "placeholder": "Volume Level",
-                "required": false,
                 "minimum": 0,
                 "maximum": 100,
                 "condition": {
@@ -64,8 +58,7 @@
             "verboseMode": {
                 "title": "Debug Mode",
                 "type": "boolean",
-                "default": false,
-                "required": false
+                "default": false
             },
             "audioFiles": {
                 "title": "Audio Buttons",
@@ -75,20 +68,19 @@
                     "title": " {{ value.name || 'New Audio Button' }}",
                     "expandable": true,
                     "expanded": false,
+                    "required": [ "name", "fileName" ],
                     "properties": {
                         "name": {
                             "title": "Name",
                             "type": "string",
-                            "placeholder": "Enter audio button name...",
-                            "required": true
+                            "placeholder": "Enter audio button name..."
                         },
                         "fileName": {
                             "title": "Audio/Playlist File Name",
                             "description": "Supported audio formats are MP3, WAV, FLAC, and OGG. Supported playlist formats are M3U and M3U8.",
                             "type": "string",
                             "placeholder": "Enter audio or playlist file name...",
-                            "pattern": "^.+[.](mp3|wav|ogg|flac|m3u|m3u8)$",
-                            "required": true
+                            "pattern": "^.+[.](mp3|wav|ogg|flac|m3u|m3u8)$"
                         },
                         "homepodIds": {
                             "title": "HomePod Ids",
@@ -96,14 +88,12 @@
                             "type": "array",
                             "minItems": 1,
                             "uniqueItems": true,
-                            "items": { "type": "string", "minLength": 1, "pattern": "\\S" },
-                            "required": false
+                            "items": { "type": "string", "minLength": 1, "pattern": "\\S" }
                         },
                         "volume": {
                             "title": "Audio default volume (0 to ignore volume)",
                             "type": "number",
-                            "placeholder": 0,
-                            "required": false
+                            "placeholder": 0
                         }
                     }
                 }
@@ -116,41 +106,35 @@
                     "title": " {{ value.name || 'New Radio' }}",
                     "expandable": true,
                     "expanded": false,
+                    "required": [ "name", "radioUrl" ],
                     "properties": {
                         "name": {
                             "title": "Name",
                             "type": "string",
-                            "placeholder": "Enter radio name...",
-                            "required": true
+                            "placeholder": "Enter radio name..."
                         },
                         "radioUrl": {
                             "title": "Radio Stream URL",
                             "type": "string",
-                            "placeholder": "Enter radio stream url...",
-                            "required": true
+                            "placeholder": "Enter radio stream url..."
                         },
                         "onSwitch": {
                             "title": "Add switch accessory",
-                            "type": "boolean",
-                            "placeholder": true,
-                            "required": false
+                            "type": "boolean"
                         },
                         "autoResume": {
                             "title": "Resume radio after reboot",
-                            "type": "boolean",
-                            "required": false
+                            "type": "boolean"
                         },
                         "metadataUrl": {
                             "title": "Radio Metadata URL",
                             "type": "string",
-                            "placeholder": "Enter radio metadata url...",
-                            "required": false
+                            "placeholder": "Enter radio metadata url..."
                         },
                         "artworkUrl": {
                             "title": "Radio Artwork URL",
                             "type": "string",
-                            "placeholder": "Enter radio Artwork url...",
-                            "required": false
+                            "placeholder": "Enter radio Artwork url..."
                         },
                         "homepodIds": {
                             "title": "HomePod Ids",
@@ -158,14 +142,16 @@
                             "type": "array",
                             "minItems": 1,
                             "uniqueItems": true,
-                            "items": { "type": "string", "minLength": 1, "pattern": "\\S" },
-                            "required": false
+                            "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "pattern": "\\S"
+                            }
                         },
                         "volume": {
                             "title": "Radio default volume (0 to ignore volume)",
                             "type": "number",
-                            "placeholder": 0,
-                            "required": false
+                            "placeholder": 0
                         }
                     }
                 }
