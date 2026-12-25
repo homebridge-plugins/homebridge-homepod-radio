@@ -72,6 +72,62 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await self.connect_to(name)
         self.connect.assert_not_awaited()
 
+
+    async def test_homeview_reconnect_reuses_initial_storage_after_file_changes(self):
+        name = "Living Room HomeView"
+        first_receiver = self.receiver(name, worker.Protocol.RAOP)
+        rediscovered_receiver = self.receiver(name, worker.Protocol.RAOP)
+        rediscovered_receiver.address = "127.0.0.2"
+        self.scan.side_effect = [[first_receiver], [rediscovered_receiver]]
+        first_device, reconnected_device = Mock(), Mock()
+        first_device.close.return_value = set()
+        reconnected_device.close.return_value = set()
+        self.connect.side_effect = [first_device, reconnected_device]
+        with TemporaryDirectory() as folder:
+            file = Path(folder) / "pairing.json"
+
+            def write_credentials(credential):
+                file.write_text(json.dumps({
+                    "version": 1,
+                    "devices": [{"protocols": {"raop": {"credentials": credential}}}],
+                }), encoding="utf-8")
+
+            write_credentials("first-credential")
+            connection = worker.WarmConnection(name, self.loop, str(file))
+            self.assertIs(await connection.ensure_connected(), first_device)
+            self.assertIs(await connection.ensure_connected(), first_device)
+            storage = self.connect.await_args.kwargs["storage"]
+            self.scan.assert_awaited_once_with(self.loop, timeout=5, storage=storage)
+            self.connect.assert_awaited_once_with(first_receiver, self.loop, storage=storage)
+            await connection.close()
+
+            write_credentials("updated-credential")
+            self.assertIs(await connection.ensure_connected(), reconnected_device)
+            self.assertIs(self.scan.await_args.kwargs["storage"], storage)
+            self.assertIs(self.connect.await_args.kwargs["storage"], storage)
+            self.assertEqual(storage.storage_model.devices[0].protocols.raop.credentials, "first-credential")
+            self.assertEqual(self.scan.await_count, 2)
+            self.assertEqual(self.connect.await_count, 2)
+            self.connect.assert_awaited_with(rediscovered_receiver, self.loop, storage=storage)
+            await connection.close()
+
+    async def test_missing_homeview_storage_reports_configuration_error(self):
+        with TemporaryDirectory() as folder:
+            file = Path(folder) / "missing.json"
+            connection = worker.WarmConnection("HomeView", self.loop, str(file))
+            with patch.object(worker, "_out") as reply, self.assertLogs(worker._LOGGER, level="ERROR"):
+                await worker.handle_play(connection, {"id": "1", "file": "sample.mp3", "volume": 25})
+            self.assertEqual(reply.call_args.args[0], {
+                "id": "1", "ok": False,
+                "error": f"Could not load HomeView pairing credentials file: {file}",
+            })
+            file.write_text('{"version":1,"devices":[]}', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Could not load HomeView pairing credentials file"):
+                await connection.ensure_connected()
+        self.scan.assert_not_awaited()
+        self.connect.assert_not_awaited()
+
+
 class WarmWorkerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.device = Mock()

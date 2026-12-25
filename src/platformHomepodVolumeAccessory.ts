@@ -26,6 +26,8 @@ export class HomepodVolumeAccessory implements AccessoryPlugin, PlaybackStreamer
             this.streamerName(),
             '',
             '',
+            undefined,
+            platform.platformConfig.homeViewCredentialsFile,
         );
 
         this.currentVolume = this.platform.platformConfig.volume;

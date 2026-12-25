@@ -33,6 +33,7 @@ export class HomepodAudioSwitchAccessory implements AccessoryPlugin, PlaybackStr
             '',
             '',
             this.warmPlayer,
+            platform.platformConfig.homeViewCredentialsFile,
         );
 
         this.service =

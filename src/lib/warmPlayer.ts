@@ -57,6 +57,7 @@ export class WarmPlayer {
         private readonly homepodId: string,
         private readonly logger: Logger,
         private readonly verboseMode: boolean,
+        private readonly homeViewCredentialsFile?: string,
     ) {
         this.debug = this.verboseMode ? this.logger.info.bind(this.logger) : this.logger.debug.bind(this.logger);
         // dist/lib/warmPlayer.js -> ../warm-worker.py == dist/warm-worker.py
@@ -71,6 +72,9 @@ export class WarmPlayer {
         this.startAttempts += 1;
 
         const args = ['-u', this.scriptPath, '--id', this.homepodId];
+        if (this.homeViewCredentialsFile) {
+            args.push('--storage-filename', this.homeViewCredentialsFile);
+        }
         if (this.verboseMode) {
             args.push('--verbose');
         }
