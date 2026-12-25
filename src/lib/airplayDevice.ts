@@ -45,6 +45,8 @@ export class AirPlayDevice {
     private readonly HEARTBEAT_TIMEOUT = 5000;
     private readonly LAST_SEEN_THRESHOLD_MS = 10000;
     private static readonly PLAYBACK_TITLE_TIMEOUT_MS = 5000;
+    // How long to leave the receiver alone after an unconfirmed cleanup.
+    private static readonly UNSAFE_COOLDOWN_MS = 30_000;
 
     private readonly DEFAULT_ARTWORK_URL =
         'https://www.apple.com/v/apple-music/q/images/shared/og__ckjrh2mu8b2a_image.png';
@@ -56,6 +58,7 @@ export class AirPlayDevice {
     private playbackClosed?: Promise<boolean>;
     private stopping?: Promise<boolean>;
     private unsafe = false;
+    private unsafeTimer: ReturnType<typeof setTimeout> | undefined;
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     private readonly debug: (message: string, ...parameters: any[]) => void;
@@ -295,8 +298,9 @@ export class AirPlayDevice {
                 const neverStarted = !!processError && playback.pid === undefined;
                 // Python reserves exit code 3 for incomplete receiver cleanup.
                 const clean = neverStarted || (!signal && (code === 0 || code === 1 || code === 2));
-                if (!clean) {
-                    this.unsafe = true;
+                // Also covers a process that outlived a failed stop and closed late.
+                if (!clean || this.unsafe) {
+                    this.blockUntilCooldown();
                 }
                 this.clearPlayback(playback);
                 if (processError || signal || code !== 0) {
@@ -325,6 +329,20 @@ export class AirPlayDevice {
         }
     }
 
+    /**
+     * Python and FFmpeg have closed, so the connection to the receiver is gone
+     * even though it never confirmed cleanup. Block playback only for a while.
+     */
+    private blockUntilCooldown(): void {
+        this.unsafe = true;
+        clearTimeout(this.unsafeTimer);
+        this.unsafeTimer = setTimeout(() => {
+            this.unsafe = false;
+            this.logger.info(`[${this.streamerName}] Playback on ${this.homepodId} is available again`);
+        }, AirPlayDevice.UNSAFE_COOLDOWN_MS);
+        this.unsafeTimer.unref();
+    }
+
     private clearPlayback(playback: child.ChildProcess): void {
         if (this.streaming === playback) {
             this.streaming = undefined;
@@ -338,6 +356,7 @@ export class AirPlayDevice {
             return this.stopping;
         }
         if (this.unsafe) {
+            this.logger.warn(`[${this.streamerName}] Playback blocked: cleanup was not confirmed on ${this.homepodId}`);
             return false;
         }
 
