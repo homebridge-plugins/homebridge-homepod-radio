@@ -14,7 +14,10 @@ import { PlaybackController } from '../dist/lib/playbackController.js';
 
 function setup(t) {
     const errors = [];
-    const logger = { error: (message) => errors.push(message), debug() {}, info() {} };
+    const warnings = [];
+    const logger = {
+        error: (message) => errors.push(message), warn: (message) => warnings.push(message), debug() {}, info() {},
+    };
     const device = new AirPlayDevice('Living Room', logger, false, 'News');
     const children = [];
     const spawn = t.mock.method(child, 'spawn', () => {
@@ -30,7 +33,7 @@ function setup(t) {
         spawn.mock.restore();
         syncBuiltinESMExports();
     });
-    return { device, children, errors, logger, spawn };
+    return { device, children, errors, warnings, logger, spawn };
 }
 
 async function close(playback, code, signal = null) {
@@ -108,15 +111,82 @@ test('a forced cold termination blocks future playback when cleanup was not conf
     assert.equal(await device.playStream('https://example.com/new', 'New', 20), false);
     assert.equal(children.length, 1);
     assert.match(errors.join('\n'), /Could not confirm playback stopped/);
+
+    t.mock.timers.tick(30_000);
+    assert.equal(device.isPlaying(), false);
+    assert.equal(await device.playStream('https://example.com/new', 'New', 20), true);
+    await close(children[1], 0);
 });
 
-test('cold receiver cleanup failure exit blocks playback after Python has closed', async (t) => {
+test('a process that outlives a failed stop stays blocked until it has closed and cooled down', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const { device, children } = setup(t);
+    await device.playFile('/media/story.mp3', 0);
+    children[0].pid = 12345;
+    t.mock.method(process, 'kill', () => true);
+    const stop = device.stop();
+    await Promise.resolve();
+    t.mock.timers.tick(5_000);
+    await new Promise(setImmediate);
+    t.mock.timers.tick(2_000);
+    assert.equal(await stop, false);
+
+    t.mock.timers.tick(300_000);
+    assert.equal(device.isPlaying(), true);
+    assert.equal(await device.playFile('/media/new.mp3', 0), false);
+
+    await close(children[0], 0);
+    t.mock.timers.tick(29_999);
+    assert.equal(device.isPlaying(), true);
+    t.mock.timers.tick(1);
+    assert.equal(await device.playFile('/media/new.mp3', 0), true);
+    assert.equal(children.length, 2);
+});
+
+test('cold receiver cleanup failure exit blocks playback only until the cooldown ends', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { device, children, warnings } = setup(t);
     await device.playFile('/media/story.mp3', 0);
     await close(children[0], 3);
     assert.equal(await device.stop(), false);
+    assert.match(warnings[0], /Playback blocked.*Living Room/);
+    t.mock.timers.tick(29_999);
     assert.equal(await device.playStream('https://example.com/new', 'New', 20), false);
     assert.equal(children.length, 1);
+
+    t.mock.timers.tick(1);
+    assert.equal(device.isPlaying(), false);
+    assert.equal(await device.stop(), true);
+    assert.equal(await device.playStream('https://example.com/new', 'New', 20), true);
+    assert.equal(children.length, 2);
+    await close(children[1], 0);
+});
+
+test('a station that lost its receiver stops blocking the other stations after the cooldown', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { device: magic, children, logger } = setup(t);
+    const radio4 = new AirPlayDevice('Living Room', logger, false, 'Radio 4');
+    const controller = new PlaybackController();
+    const [magicStreamer, radio4Streamer] = [magic, radio4].map((device) => ({
+        stopRequested: async () => { if (!await device.stop()) { throw new Error('not stopped'); } },
+        volumeUpdated: async () => {},
+    }));
+    controller.addStreamer(magicStreamer);
+    controller.addStreamer(radio4Streamer);
+    const pressRadio4 = () => controller.replace(radio4Streamer, 'Living Room', 20, () => {
+        void radio4.playStream('https://example.com/radio4', 'Radio 4', 20);
+    });
+
+    await magic.playStream('https://example.com/magic', 'Magic', 20);
+    await close(children[0], 3);
+    await assert.rejects(pressRadio4(), /not stopped/);
+    assert.equal(children.length, 1);
+
+    t.mock.timers.tick(30_000);
+    assert.equal(await pressRadio4(), true);
+    assert.equal(children.length, 2);
+    assert.equal(radio4.isPlaying(), true);
+    await close(children[1], 0);
 });
 
 test('stale child events leave the new radio heartbeat running', async (t) => {
