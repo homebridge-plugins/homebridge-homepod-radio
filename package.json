@@ -19,6 +19,7 @@
     "homebridge-plugin",
     "plugin",
     "homebridge plugin",
+    "supports-hap",
     "homepod",
     "homepod mini",
     "apple tv",
