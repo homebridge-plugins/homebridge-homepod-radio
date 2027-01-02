@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { PlaybackController } from '../dist/lib/playbackController.js';
 import { createHash } from 'node:crypto';
 import { HomepodRadioPlatformConfig } from '../dist/platformConfig.js';
@@ -36,6 +36,24 @@ test('homepodId fallback, explicit targets, and validation', () => {
     assert.deepEqual(new HomepodRadioPlatformConfig(config({
         radios: [{ ...radio, homepodIds: ['B'] }],
     })).radios[0].homepodIds, ['B']);
+});
+
+test('HomeView is opt-in and requires a non-blank credentials path', () => {
+    for (const isHomeView of [undefined, false]) {
+        const parsed = new HomepodRadioPlatformConfig(config({ isHomeView, homeViewCredentialsFile: 42 }));
+        assert.equal(parsed.isHomeView, false);
+        assert.equal(parsed.homeViewCredentialsFile, undefined);
+    }
+    for (const homeViewCredentialsFile of [undefined, '', '  ', 42]) {
+        assert.throws(() => new HomepodRadioPlatformConfig(config({
+            isHomeView: true, homeViewCredentialsFile,
+        })), /homeViewCredentialsFile/);
+    }
+    const parsed = new HomepodRadioPlatformConfig(config({
+        isHomeView: true, homeViewCredentialsFile: 'pairing credentials.json',
+    }));
+    assert.equal(parsed.isHomeView, true);
+    assert.equal(parsed.homeViewCredentialsFile, resolve('pairing credentials.json'));
 });
 
 // Minimal Homebridge surface; no network, physical device, or persistent storage.
@@ -119,6 +137,21 @@ test('only selected pairings are published; playback and warm workers are isolat
     assert.ok(!b.streamers.includes(platform.platformActions));
     shutdown();
     assert.equal(WarmPlayer.prototype.stop.mock.callCount(), 2);
+});
+
+test('the platform propagates HomeView storage to each playback and volume entry point', async (t) => {
+    const file = '/homebridge/paired devices.json';
+    const { platform, shutdown } = await launch(t, {
+        homepodId: 'A', isHomeView: true, homeViewCredentialsFile: file, enableVolumeControl: true,
+        radios: [radio], audioFiles: [audio],
+    });
+    const controller = platform.playbackControllers.get('A');
+    assert.equal(controller.streamers.length, 4);
+    for (const streamer of controller.streamers) {
+        assert.deepEqual(streamer.device.storageArgs, ['--storage-filename', file]);
+    }
+    assert.equal(platform.warmPlayers.get('A').homeViewCredentialsFile, file);
+    shutdown();
 });
 
 test('explicit targets work without a default; HTTP gives a clear error; warm opt-out works', async (t) => {

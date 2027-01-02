@@ -38,6 +38,10 @@ export class HomepodRadioPlatformWebActions implements PlaybackStreamer {
             this.logger,
             this.config.verboseMode,
             this.streamerName(),
+            undefined,
+            undefined,
+            undefined,
+            this.config.homeViewCredentialsFile,
         );
     }
 
